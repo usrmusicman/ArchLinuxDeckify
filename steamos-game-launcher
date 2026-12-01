@@ -1,0 +1,981 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
+
+# Shared & default paths
+STEAM_ROOT_DIR="${STEAM_ROOT_DIR:-$HOME/.local/share/Steam}"
+COMPAT_TOOLS_DIR="${COMPAT_TOOLS_DIR:-$STEAM_ROOT_DIR/compatibilitytools.d}"
+STEAMAPPS_COMMON_DIR="${STEAMAPPS_COMMON_DIR:-$STEAM_ROOT_DIR/steamapps/common}"
+PREFIXES_BASE_DIR="${PREFIXES_BASE_DIR:-$HOME/.proton_prefixes}"
+STEAMOS_SESSION_CONFIG="${STEAMOS_SESSION_CONFIG:-$HOME/.config/steamos-session/steamos-session-config}"
+LAUNCHPAD_SETTINGS_FILE="${LAUNCHPAD_SETTINGS_FILE:-$HOME/.config/steamos-launchpad/steamos-launchpad-settings.sh}"
+START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
+DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
+
+CREATE_PFX_SENTINEL="__CREATE_NEW_PREFIX__"
+NO_RUNTIME_SENTINEL="__NO_RUNTIME__"
+
+# CLI arguments
+CLI_ACTION=""
+CLI_ROOT_SOURCE_PATH=""
+CLI_BINARY=""
+CLI_RUNTIME=""
+CLI_NO_RUNTIME=0
+CLI_PROTON_DIR=""
+CLI_PREFIX_DIR=""
+CLI_CREATE_PFX=""
+EXTRA_ARGS=()
+
+show_help() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
+
+Unified SteamOS launcher and link manager.
+
+General Options:
+  --action <launch|link>    Skip initial dialog and run 'launch' or 'link'
+  -h, --help                Show this help message and exit
+
+Create Links Options:
+  --root-source-path <dir>  Source root directory for link creation
+
+Launch Game Options:
+  -b, --binary <path>       Full path to target binary/script or .exe/.bat/.cmd
+  -r, --runtime <path>      Full path to Steam Linux Runtime entrypoint script
+      --no-runtime          Run Linux binary directly without a Steam Runtime
+  -p, --proton <dir>        Full path to Proton version root directory
+  -d, --prefix <dir>        Full path to existing Proton prefix root directory
+      --create-pfx <dir>    Full path for a new Proton prefix root directory
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --action)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
+            CLI_ACTION="$2"
+            shift 2
+            ;;
+        --action=*)
+            CLI_ACTION="${1#*=}"
+            [[ -n "$CLI_ACTION" ]] || { echo "Error: --action requires a non-empty value." >&2; exit 1; }
+            shift
+            ;;
+        --root-source-path)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
+            CLI_ROOT_SOURCE_PATH="$2"
+            shift 2
+            ;;
+        --root-source-path=*)
+            CLI_ROOT_SOURCE_PATH="${1#*=}"
+            [[ -n "$CLI_ROOT_SOURCE_PATH" ]] || { echo "Error: --root-source-path requires a directory path." >&2; exit 1; }
+            shift
+            ;;
+        -b|--binary)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
+            CLI_BINARY="$2"
+            shift 2
+            ;;
+        --binary=*)
+            CLI_BINARY="${1#*=}"
+            [[ -n "$CLI_BINARY" ]] || { echo "Error: --binary requires a non-empty path." >&2; exit 1; }
+            shift
+            ;;
+        -r|--runtime)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
+            CLI_RUNTIME="$2"
+            shift 2
+            ;;
+        --runtime=*)
+            CLI_RUNTIME="${1#*=}"
+            [[ -n "$CLI_RUNTIME" ]] || { echo "Error: --runtime requires a non-empty path." >&2; exit 1; }
+            shift
+            ;;
+        --no-runtime)
+            CLI_NO_RUNTIME=1
+            shift
+            ;;
+        -p|--proton)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
+            CLI_PROTON_DIR="$2"
+            shift 2
+            ;;
+        --proton=*)
+            CLI_PROTON_DIR="${1#*=}"
+            [[ -n "$CLI_PROTON_DIR" ]] || { echo "Error: --proton requires a non-empty path." >&2; exit 1; }
+            shift
+            ;;
+        -d|--prefix)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
+            CLI_PREFIX_DIR="$2"
+            shift 2
+            ;;
+        --prefix=*)
+            CLI_PREFIX_DIR="${1#*=}"
+            [[ -n "$CLI_PREFIX_DIR" ]] || { echo "Error: --prefix requires a non-empty path." >&2; exit 1; }
+            shift
+            ;;
+        --create-pfx)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
+            CLI_CREATE_PFX="$2"
+            shift 2
+            ;;
+        --create-pfx=*)
+            CLI_CREATE_PFX="${1#*=}"
+            [[ -n "$CLI_CREATE_PFX" ]] || { echo "Error: --create-pfx requires a non-empty path." >&2; exit 1; }
+            shift
+            ;;
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        --)
+            shift
+            EXTRA_ARGS+=("$@")
+            break
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+has_gui() {
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]
+}
+
+notify_message() {
+    local kind="$1"
+    local title="$2"
+    local msg="$3"
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "$title" --"${kind}" "$msg" 2>/dev/null || true
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        zenity --"${kind}" --title="$title" --text="$msg" 2>/dev/null || true
+    else
+        echo "$title: $msg" >&2
+    fi
+}
+
+load_settings() {
+    if [[ -f "$STEAMOS_SESSION_CONFIG" ]]; then
+        # shellcheck disable=SC1090
+        source "$STEAMOS_SESSION_CONFIG"
+    elif [[ -f "$LAUNCHPAD_SETTINGS_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$LAUNCHPAD_SETTINGS_FILE"
+    else
+        echo "Error: Session settings file not found at '$STEAMOS_SESSION_CONFIG' (and fallback '$LAUNCHPAD_SETTINGS_FILE' not found)." >&2
+        exit 1
+    fi
+}
+
+# ==============================================================================
+# Initial Selection Dialog
+# ==============================================================================
+choose_main_action() {
+    if [[ -n "$CLI_ACTION" ]]; then
+        case "$CLI_ACTION" in
+            launch|Launch|launch_game|Launch\ Game) printf 'launch\n'; return 0 ;;
+            link|Link|create_links|Create\ Links) printf 'link\n'; return 0 ;;
+            *) echo "Error: Unknown --action '$CLI_ACTION'." >&2; return 1 ;;
+        esac
+    fi
+
+    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
+        printf 'link\n'
+        return 0
+    fi
+    if [[ -n "$CLI_PROTON_DIR" || -n "$CLI_PREFIX_DIR" || -n "$CLI_CREATE_PFX" || -n "$CLI_RUNTIME" || "$CLI_NO_RUNTIME" -eq 1 ]]; then
+        printf 'launch\n'
+        return 0
+    fi
+
+    local opt_launch="Launch Game"
+    local opt_link="Create Links"
+    local choice=""
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        choice=$(kdialog --title "SteamOS Launcher" --menu "Select an action:" \
+            "launch" "$opt_launch" \
+            "link" "$opt_link" 2>/dev/null) || return 1
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        choice=$(zenity --list --title="SteamOS Launcher" \
+            --text="Select an action:" \
+            --column="Action" --column="Description" \
+            "launch" "$opt_launch" \
+            "link" "$opt_link" \
+            --print-column=1 --hide-column=1 \
+            --width=420 --height=220 2>/dev/null) || return 1
+    else
+        echo "=== SteamOS Launcher ===" >&2
+        echo "  1) $opt_launch" >&2
+        echo "  2) $opt_link" >&2
+        local num=""
+        while true; do
+            printf "Enter selection [1-2]: " >&2
+            read -r num || return 1
+            case "$num" in
+                1) choice="launch"; break ;;
+                2) choice="link"; break ;;
+                *) echo "Invalid selection. Try again." >&2 ;;
+            esac
+        done
+    fi
+
+    [[ -n "$choice" ]] || return 1
+    printf '%s\n' "$choice"
+}
+
+# ==============================================================================
+# Create Links Workflow (from steamos-linkallgames-loader.sh)
+# ==============================================================================
+select_source_dir() {
+    local chosen=""
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        if chosen=$(kdialog --getexistingdirectory "/" "Select Source Root Folder" 2>/dev/null); then
+            if [[ -n "$chosen" ]]; then
+                printf '%s\n' "$chosen"
+                return 0
+            fi
+        fi
+        echo "Error: No folder selected in kdialog." >&2
+        return 1
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        if chosen=$(zenity --file-selection --directory --filename="/" --title="Select Source Root Folder" 2>/dev/null); then
+            if [[ -n "$chosen" ]]; then
+                printf '%s\n' "$chosen"
+                return 0
+            fi
+        fi
+        echo "Error: No folder selected in zenity." >&2
+        return 1
+    elif [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
+        printf '%s\n' "$CLI_ROOT_SOURCE_PATH"
+        return 0
+    else
+        echo "Error: Neither kdialog nor zenity is available, and --root-source-path was not provided." >&2
+        return 1
+    fi
+}
+
+run_create_links() {
+    local selected_src
+    selected_src=$(select_source_dir) || exit 1
+
+    if [[ ! -d "$selected_src" ]]; then
+        echo "Error: Selected source path '$selected_src' is not a valid directory." >&2
+        exit 1
+    fi
+
+    local src_dir
+    src_dir=$(realpath "$selected_src")
+
+    cd "$src_dir" || {
+        echo "Error: Failed to cd into source root directory '$src_dir'." >&2
+        exit 1
+    }
+
+    mkdir -p "$DEST_PORTS_DIR"
+    local dest_real
+    dest_real=$(realpath "$DEST_PORTS_DIR")
+
+    case "$dest_real/" in
+        "$src_dir/"*)
+            echo "Error: Destination '$dest_real' is inside source '$src_dir'. Aborting to avoid infinite nesting." >&2
+            exit 1
+            ;;
+    esac
+
+    echo "Checking for broken links in '$dest_real'..."
+    local -a BROKEN_LINKS=()
+    while IFS= read -r -d '' broken_link; do
+        BROKEN_LINKS+=("$broken_link")
+    done < <(find "$dest_real" -xtype l -print0 2>/dev/null)
+
+    if [[ ${#BROKEN_LINKS[@]} -gt 0 ]]; then
+        for broken_link in "${BROKEN_LINKS[@]}"; do
+            rm -f "$broken_link"
+            echo "Removed broken link: $broken_link"
+        done
+    else
+        echo "No broken links found in '$dest_real'."
+    fi
+    echo ""
+
+    mapfile -d '' -t FOUND_SCRIPTS < <(
+        find "$src_dir" -mindepth 2 -type f \( -name "GameLinkerLinux.sh" -o -name "GameLinkerProton.sh" \) -print0 | sort -z
+    )
+
+    local TOTAL=0
+    local SUCCEEDED=0
+    local FAILED=0
+
+    if [[ ${#FOUND_SCRIPTS[@]} -eq 0 ]]; then
+        echo "No GameLinkerLinux.sh or GameLinkerProton.sh scripts found under '$src_dir'."
+        echo ""
+    else
+        for script_path in "${FOUND_SCRIPTS[@]}"; do
+            local game_dir script_name rc
+            game_dir="$(dirname "$script_path")"
+            script_name="$(basename "$script_path")"
+            TOTAL=$((TOTAL + 1))
+
+            echo "=== [$TOTAL] Running '$script_name' in '$game_dir' ==="
+
+            if (
+                cd "$game_dir" || exit 1
+                if [[ -x "./$script_name" ]]; then
+                    "./$script_name"
+                else
+                    bash "./$script_name"
+                fi
+            ); then
+                SUCCEEDED=$((SUCCEEDED + 1))
+                echo "Completed: '$script_name'"
+            else
+                rc=$?
+                FAILED=$((FAILED + 1))
+                echo "Error: '$script_name' in '$game_dir' exited with status $rc." >&2
+            fi
+            echo ""
+        done
+
+        echo "Summary: Total=$TOTAL | Succeeded=$SUCCEEDED | Failed=$FAILED"
+        echo ""
+    fi
+
+    shopt -s nullglob
+    local entry folder_path folder_name link_path target_real
+    for entry in "$src_dir"/*/; do
+        folder_path="${entry%/}"
+        folder_name=$(basename "$folder_path")
+        link_path="$dest_real/$folder_name"
+
+        if [[ -L "$folder_path" ]]; then
+            echo "Skipping symlinked source folder: $folder_path"
+            continue
+        fi
+
+        target_real=$(realpath "$folder_path")
+        if [[ "$target_real" = "$dest_real" ]]; then
+            echo "Skipping destination directory itself: $target_real"
+            continue
+        fi
+
+        if [[ -L "$link_path" ]]; then
+            rm "$link_path"
+        elif [[ -e "$link_path" ]]; then
+            echo "Skipping '$link_path': a non-symlink file or directory already exists there." >&2
+            continue
+        fi
+
+        ln -s "$target_real" "$link_path"
+        echo "Linked: $link_path -> $target_real"
+    done
+    shopt -u nullglob
+
+    if [[ "$FAILED" -gt 0 ]]; then
+        exit 1
+    fi
+}
+
+# ==============================================================================
+# Binary Selection & Extension Routing
+# ==============================================================================
+choose_target_binary() {
+    local start_dir="${1:-$START_DIR}"
+    local bin_path=""
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        bin_path=$(kdialog --title "Select Game Binary" --getopenfilename "$start_dir" "*" 2>/dev/null) || return 1
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        bin_path=$(zenity --file-selection --title="Select Game Binary" --filename="$start_dir/" 2>/dev/null) || return 1
+    else
+        echo "=== Select Game Binary ===" >&2
+        while true; do
+            printf "Enter path to binary [%s]: " "$start_dir" >&2
+            read -r bin_path || return 1
+            bin_path="${bin_path%\"}"
+            bin_path="${bin_path#\"}"
+            bin_path="${bin_path%\'}"
+            bin_path="${bin_path#\'}"
+            bin_path="${bin_path/#\~/$HOME}"
+            [[ -f "$bin_path" ]] && break
+            echo "File not found: $bin_path" >&2
+        done
+    fi
+
+    [[ -n "$bin_path" ]] || return 1
+    printf '%s\n' "$bin_path"
+}
+
+is_windows_script_or_exe() {
+    local file_path="$1"
+    case "$file_path" in
+        *.exe|*.EXE|*.bat|*.BAT|*.cmd|*.CMD)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# ==============================================================================
+# Runtime & Proton Discovery (compatibilitytools.d + steamapps/common)
+# ==============================================================================
+resolve_steam_runtime_entrypoint() {
+    local rt_dir="$1"
+    local candidates=(
+        "$rt_dir/run-in-soldier"
+        "$rt_dir/run-in-sniper"
+        "$rt_dir/run-in-scout-on-soldier"
+        "$rt_dir/run"
+    )
+    local c
+    for c in "${candidates[@]}"; do
+        if [[ -x "$c" ]]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+
+    local f
+    for f in "$rt_dir"/run*; do
+        if [[ -f "$f" && -x "$f" ]]; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+collect_linux_runtime_candidates() {
+    local search_dirs=("$COMPAT_TOOLS_DIR" "$STEAMAPPS_COMMON_DIR")
+    local base_dir d folder_name lower_name
+
+    for base_dir in "${search_dirs[@]}"; do
+        [[ -d "$base_dir" ]] || continue
+        while IFS= read -r d; do
+            folder_name="$(basename "$d")"
+            lower_name="${folder_name,,}"
+            if [[ "$lower_name" == *steamruntime* || "$lower_name" == *steamlinuxruntime* ]]; then
+                printf '%s (%s)|%s|%s\n' "$folder_name" "$(basename "$base_dir")" "$folder_name" "$d"
+            fi
+        done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d | sort -V)
+    done
+
+    printf 'None / Direct Linux (No Runtime)|%s|\n' "$NO_RUNTIME_SENTINEL"
+}
+
+choose_linux_runtime_entry() {
+    local -a entries=()
+    mapfile -t entries < <(collect_linux_runtime_candidates)
+    [[ ${#entries[@]} -gt 0 ]] || { echo "Error: No Steam Linux Runtime directories found." >&2; return 1; }
+
+    local -a labels=()
+    local entry label
+    for entry in "${entries[@]}"; do
+        label="${entry%%|*}"
+        labels+=("$label")
+    done
+
+    local chosen_idx=""
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        local -a kd_args=()
+        local i
+        for i in "${!labels[@]}"; do
+            kd_args+=("$i" "${labels[$i]}")
+        done
+        chosen_idx=$(kdialog --title "Select Steam Linux Runtime" \
+            --menu "Select a Steam Runtime compatibility layer:" \
+            "${kd_args[@]}" 2>/dev/null) || return 1
+        [[ -n "$chosen_idx" ]] || return 1
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        local -a z_rows=()
+        local i
+        for i in "${!labels[@]}"; do
+            z_rows+=("$i" "${labels[$i]}")
+        done
+        chosen_idx=$(zenity --list --title="Select Steam Linux Runtime" \
+            --text="Select a Steam Runtime compatibility layer:" \
+            --column="ID" --column="Runtime" \
+            "${z_rows[@]}" --print-column=1 --hide-column=1 \
+            --width=560 --height=320 2>/dev/null) || return 1
+        [[ -n "$chosen_idx" ]] || return 1
+    else
+        echo "=== Select Steam Linux Runtime ===" >&2
+        local i
+        for i in "${!labels[@]}"; do
+            printf "  %d) %s\n" "$((i + 1))" "${labels[$i]}" >&2
+        done
+        local num=""
+        while true; do
+            printf "Enter selection [1-%d]: " "${#labels[@]}" >&2
+            read -r num || return 1
+            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#labels[@]} )); then
+                chosen_idx=$((num - 1))
+                break
+            fi
+            echo "Invalid selection. Try again." >&2
+        done
+    fi
+
+    printf '%s\n' "${entries[$chosen_idx]}"
+}
+
+collect_proton_candidates() {
+    local search_dirs=("$COMPAT_TOOLS_DIR" "$STEAMAPPS_COMMON_DIR")
+    local base_dir d folder_name lower_name
+
+    for base_dir in "${search_dirs[@]}"; do
+        [[ -d "$base_dir" ]] || continue
+        while IFS= read -r d; do
+            folder_name="$(basename "$d")"
+            lower_name="${folder_name,,}"
+            if [[ "$lower_name" == *proton* ]]; then
+                printf '%s (%s)|%s|%s\n' "$folder_name" "$(basename "$base_dir")" "$folder_name" "$d"
+            fi
+        done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d | sort -V)
+    done
+}
+
+choose_proton_entry() {
+    local -a entries=()
+    mapfile -t entries < <(collect_proton_candidates)
+    [[ ${#entries[@]} -gt 0 ]] || {
+        notify_message "error" "No Proton Found" "No directories with 'Proton' in their name were found in:\n$COMPAT_TOOLS_DIR\n$STEAMAPPS_COMMON_DIR"
+        return 1
+    }
+
+    local -a labels=()
+    local entry label
+    for entry in "${entries[@]}"; do
+        label="${entry%%|*}"
+        labels+=("$label")
+    done
+
+    local chosen_idx=""
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        local -a kd_args=()
+        local i
+        for i in "${!labels[@]}"; do
+            kd_args+=("$i" "${labels[$i]}")
+        done
+        chosen_idx=$(kdialog --title "Select Proton" \
+            --menu "Select a Proton compatibility tool:" \
+            "${kd_args[@]}" 2>/dev/null) || return 1
+        [[ -n "$chosen_idx" ]] || return 1
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        local -a z_rows=()
+        local i
+        for i in "${!labels[@]}"; do
+            z_rows+=("$i" "${labels[$i]}")
+        done
+        chosen_idx=$(zenity --list --title="Select Proton" \
+            --text="Select a Proton compatibility tool:" \
+            --column="ID" --column="Proton" \
+            "${z_rows[@]}" --print-column=1 --hide-column=1 \
+            --width=560 --height=320 2>/dev/null) || return 1
+        [[ -n "$chosen_idx" ]] || return 1
+    else
+        echo "=== Select Proton ===" >&2
+        local i
+        for i in "${!labels[@]}"; do
+            printf "  %d) %s\n" "$((i + 1))" "${labels[$i]}" >&2
+        done
+        local num=""
+        while true; do
+            printf "Enter selection [1-%d]: " "${#labels[@]}" >&2
+            read -r num || return 1
+            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#labels[@]} )); then
+                chosen_idx=$((num - 1))
+                break
+            fi
+            echo "Invalid selection. Try again." >&2
+        done
+    fi
+
+    printf '%s\n' "${entries[$chosen_idx]}"
+}
+
+# ==============================================================================
+# Linux Runtime Execution (from steamos-linux-launcher.sh)
+# ==============================================================================
+is_linux_binary() {
+    local file_path="$1"
+    [[ -f "$file_path" && -s "$file_path" ]] || return 1
+
+    local magic first_two
+    magic=$(LC_ALL=C dd if="$file_path" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    [[ "$magic" == "7f454c46" ]] && return 0
+
+    first_two=$(LC_ALL=C dd if="$file_path" bs=1 count=2 2>/dev/null)
+    [[ "$first_two" == "#!" ]] && return 0
+
+    return 1
+}
+
+verify_linux_execution_capability() {
+    local exec_path="$1"
+    local runtime_path="$2"
+    local runtime_disabled="$3"
+
+    if ! is_linux_binary "$exec_path"; then
+        notify_message "error" "Invalid Linux Binary" "'$exec_path' is not a valid Linux ELF binary or script."
+        return 1
+    fi
+
+    if [[ ! -x "$exec_path" ]]; then
+        chmod +x "$exec_path" 2>/dev/null || {
+            notify_message "error" "Permission Error" "Cannot set executable permission on '$exec_path'."
+            return 1
+        }
+    fi
+
+    if [[ "$runtime_disabled" != "true" && -n "$runtime_path" && ! -x "$runtime_path" ]]; then
+        notify_message "error" "Runtime Unavailable" "Selected runtime is missing or not executable:\n$runtime_path"
+        return 1
+    fi
+
+    return 0
+}
+
+write_linux_launcher() {
+    local launcher_out="$1"
+    local exec_path="$2"
+    local runtime_path="$3"
+    local runtime_disabled="$4"
+
+    if [[ "$runtime_disabled" == "true" || -z "$runtime_path" ]]; then
+        cat <<EOF > "$launcher_out"
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec $(printf '%q' "$SCRIPT_PATH") \\
+  --action launch \\
+  --binary $(printf '%q' "$exec_path") \\
+  --no-runtime \\
+  "\$@"
+EOF
+    else
+        cat <<EOF > "$launcher_out"
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec $(printf '%q' "$SCRIPT_PATH") \\
+  --action launch \\
+  --binary $(printf '%q' "$exec_path") \\
+  --runtime $(printf '%q' "$runtime_path") \\
+  "\$@"
+EOF
+    fi
+
+    chmod +x "$launcher_out"
+}
+
+run_linux_flow() {
+    local exec_path="$1"
+    local exec_dir
+    exec_dir="$(dirname "$exec_path")"
+
+    local SELECTED_RUNTIME=""
+    local STEAM_RUNTIME_DISABLED="false"
+
+    if (( CLI_NO_RUNTIME == 1 )); then
+        STEAM_RUNTIME_DISABLED="true"
+        SELECTED_RUNTIME=""
+    elif [[ -n "$CLI_RUNTIME" ]]; then
+        [[ -x "$CLI_RUNTIME" ]] || { echo "Runtime not executable: '$CLI_RUNTIME'" >&2; exit 1; }
+        SELECTED_RUNTIME="$(realpath "$CLI_RUNTIME")"
+        STEAM_RUNTIME_DISABLED="false"
+    else
+        local selected_entry chosen_folder_name chosen_full_path
+        selected_entry=$(choose_linux_runtime_entry) || exit 0
+        chosen_folder_name=$(printf '%s\n' "$selected_entry" | cut -d'|' -f2)
+        chosen_full_path=$(printf '%s\n' "$selected_entry" | cut -d'|' -f3)
+
+        if [[ "$chosen_folder_name" == "$NO_RUNTIME_SENTINEL" ]]; then
+            STEAM_RUNTIME_DISABLED="true"
+            SELECTED_RUNTIME=""
+        else
+            SELECTED_RUNTIME=$(resolve_steam_runtime_entrypoint "$chosen_full_path") || {
+                notify_message "error" "Runtime Entrypoint Missing" "Could not find an executable runtime script inside:\n$chosen_full_path"
+                exit 1
+            }
+            STEAM_RUNTIME_DISABLED="false"
+        fi
+    fi
+
+    verify_linux_execution_capability "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED" || exit 1
+
+    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
+        export DXVK_HDR="${DXVK_HDR:-1}"
+        export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
+        export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
+    fi
+
+    local launcher_out="$exec_dir/Linux_App_Launcher.sh"
+    write_linux_launcher "$launcher_out" "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED"
+
+    local target_cmd=()
+    if [[ "$STEAM_RUNTIME_DISABLED" == "true" || -z "$SELECTED_RUNTIME" ]]; then
+        target_cmd=("$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
+    else
+        target_cmd=("$SELECTED_RUNTIME" "$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
+    fi
+
+    cd -- "$exec_dir"
+    exec "${target_cmd[@]}"
+}
+
+# ==============================================================================
+# Proton Prefix & Execution Flow (from steamos-proton-launcher.sh)
+# ==============================================================================
+list_dirs() {
+    [[ -d "$1" ]] && find "$1" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V
+}
+
+pick_prefix_menu() {
+    local base_dir="$1"
+    shift
+    local -a existing=("$@")
+    local create_label="Create New Prefix..."
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        local -a args=()
+        local item
+        for item in "${existing[@]}"; do
+            args+=("$item" "$item")
+        done
+        args+=("$CREATE_PFX_SENTINEL" "$create_label")
+        local sel
+        sel=$(kdialog --title "Select Prefix" --menu "Select Prefix:" "${args[@]}")
+        [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
+        printf '%s\n' "$sel"
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        local -a rows=("${existing[@]}")
+        rows+=("$create_label")
+        local sel
+        sel=$(zenity --list --title="Select Prefix" --text="Select Prefix:" --column="Name" "${rows[@]}")
+        [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
+        if [[ "$sel" == "$create_label" ]]; then
+            printf '%s\n' "$CREATE_PFX_SENTINEL"
+        else
+            printf '%s\n' "$sel"
+        fi
+    else
+        local -a opts=("${existing[@]}")
+        opts+=("$create_label")
+        local opt
+        select opt in "${opts[@]}"; do
+            if [[ -n "${opt:-}" ]]; then
+                if [[ "$opt" == "$create_label" ]]; then
+                    printf '%s\n' "$CREATE_PFX_SENTINEL"
+                else
+                    printf '%s\n' "$opt"
+                fi
+                break
+            fi
+        done
+    fi
+}
+
+prompt_new_prefix_name() {
+    local base_dir="$1"
+    local new_name=""
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        new_name=$(kdialog --title "Create New Prefix" --inputbox "Enter new prefix name under:\n$base_dir" "")
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        new_name=$(zenity --entry --title="Create New Prefix" --text="Enter new prefix name under:\n$base_dir")
+    else
+        read -rp "New prefix name under '$base_dir': " new_name
+    fi
+
+    new_name="${new_name#"${new_name%%[![:space:]]*}"}"
+    new_name="${new_name%"${new_name##*[![:space:]]}"}"
+    [[ -n "$new_name" ]] || { echo "Prefix creation cancelled or empty name." >&2; exit 1; }
+    [[ "$new_name" != *"/"* ]] || { echo "Prefix name cannot contain '/': '$new_name'" >&2; exit 1; }
+
+    printf '%s\n' "$new_name"
+}
+
+write_windows_launcher() {
+    local launcher_path="$1"
+    local target_path="$2"
+    local proton_dir="$3"
+    local prefix_dir="$4"
+
+    cat <<EOF > "$launcher_path"
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec "$SCRIPT_PATH" \\
+  --action launch \\
+  --binary "$target_path" \\
+  --proton "$proton_dir" \\
+  --prefix "$prefix_dir" \\
+  "\$@"
+EOF
+    chmod +x "$launcher_path"
+}
+
+run_proton_flow() {
+    local target_path="$1"
+
+    local TARGET
+    TARGET=$(realpath "$target_path")
+    local TARGET_DIR TARGET_BASE WINDOWS_LAUNCHER
+    TARGET_DIR=$(dirname "$TARGET")
+    TARGET_BASE=$(basename "$TARGET")
+    WINDOWS_LAUNCHER="$TARGET_DIR/Proton_Windows_Launcher.sh"
+
+    local PROTON_DIR=""
+    if [[ -n "$CLI_PROTON_DIR" ]]; then
+        [[ -d "$CLI_PROTON_DIR" ]] || { echo "Invalid Proton directory: '$CLI_PROTON_DIR'" >&2; exit 1; }
+        PROTON_DIR=$(realpath "$CLI_PROTON_DIR")
+    else
+        local selected_entry chosen_folder_name
+        selected_entry=$(choose_proton_entry) || exit 0
+        chosen_folder_name=$(printf '%s\n' "$selected_entry" | cut -d'|' -f2)
+        if [[ "${chosen_folder_name,,}" != *proton* ]]; then
+            notify_message "error" "Invalid Proton Selection" "Selected folder '$chosen_folder_name' does not have 'Proton' in its name."
+            exit 1
+        fi
+        PROTON_DIR=$(printf '%s\n' "$selected_entry" | cut -d'|' -f3)
+        PROTON_DIR=$(realpath "$PROTON_DIR")
+    fi
+
+    local PROTON_RUNNER="$PROTON_DIR/proton"
+    [[ -x "$PROTON_RUNNER" ]] || { echo "Missing proton runner: $PROTON_RUNNER" >&2; exit 1; }
+
+    mkdir -p "$PREFIXES_BASE_DIR"
+    local PREFIX_DIR=""
+    if [[ -n "$CLI_CREATE_PFX" ]]; then
+        mkdir -p "$CLI_CREATE_PFX"
+        PREFIX_DIR=$(realpath "$CLI_CREATE_PFX")
+    elif [[ -n "$CLI_PREFIX_DIR" ]]; then
+        mkdir -p "$CLI_PREFIX_DIR"
+        PREFIX_DIR=$(realpath "$CLI_PREFIX_DIR")
+    else
+        mapfile -t PREFIXES < <(list_dirs "$PREFIXES_BASE_DIR")
+        local PREFIX_CHOICE
+        PREFIX_CHOICE=$(pick_prefix_menu "$PREFIXES_BASE_DIR" "${PREFIXES[@]+"${PREFIXES[@]}"}")
+        if [[ "$PREFIX_CHOICE" == "$CREATE_PFX_SENTINEL" ]]; then
+            local NEW_PFX_NAME
+            NEW_PFX_NAME=$(prompt_new_prefix_name "$PREFIXES_BASE_DIR")
+            mkdir -p "$PREFIXES_BASE_DIR/$NEW_PFX_NAME"
+            PREFIX_DIR=$(realpath "$PREFIXES_BASE_DIR/$NEW_PFX_NAME")
+        else
+            PREFIX_DIR=$(realpath "$PREFIXES_BASE_DIR/$PREFIX_CHOICE")
+        fi
+    fi
+
+    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
+        export DXVK_HDR="${DXVK_HDR:-1}"
+        export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
+        export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
+    fi
+
+    export STEAM_COMPAT_DATA_PATH="$PREFIX_DIR"
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT_DIR"
+
+    local WINESERVER_BIN="$PROTON_DIR/files/bin/wineserver"
+    local COMPAT_PREFIX_DIR="$STEAM_COMPAT_DATA_PATH/pfx"
+    local LAUNCH_PID=""
+    local CLEANED_UP=0
+
+    cleanup() {
+        if [[ "$CLEANED_UP" -eq 1 ]]; then
+            return 0
+        fi
+        CLEANED_UP=1
+
+        if [[ -n "${TARGET_BASE:-}" ]]; then
+            pkill -KILL -u "$(id -u)" -f -i "$TARGET_BASE" >/dev/null 2>&1 || true
+        fi
+
+        if [[ -x "$WINESERVER_BIN" ]]; then
+            WINEPREFIX="$COMPAT_PREFIX_DIR" "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
+        fi
+
+        pkill -KILL -u "$(id -u)" -x "winedevice.exe" >/dev/null 2>&1 || true
+        pkill -KILL -u "$(id -u)" -x "winedevice" >/dev/null 2>&1 || true
+        pkill -KILL -u "$(id -u)" -f "$COMPAT_PREFIX_DIR" >/dev/null 2>&1 || true
+
+        if [[ -n "$LAUNCH_PID" ]]; then
+            kill -KILL -- "-$LAUNCH_PID" >/dev/null 2>&1 || true
+            kill -KILL "$LAUNCH_PID" >/dev/null 2>&1 || true
+            wait "$LAUNCH_PID" 2>/dev/null || true
+        fi
+    }
+    trap cleanup EXIT INT TERM
+
+    write_windows_launcher "$WINDOWS_LAUNCHER" "$TARGET" "$PROTON_DIR" "$PREFIX_DIR"
+
+    cd "$TARGET_DIR"
+
+    local proton_cmd=()
+    case "$TARGET" in
+        *.bat|*.BAT|*.cmd|*.CMD) proton_cmd=("$PROTON_RUNNER" run cmd.exe /c "$TARGET" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}") ;;
+        *.exe|*.EXE) proton_cmd=("$PROTON_RUNNER" run "$TARGET" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}") ;;
+    esac
+
+    local EXIT_CODE=0
+    set +e
+    setsid "${proton_cmd[@]}" &
+    LAUNCH_PID=$!
+    wait "$LAUNCH_PID"
+    EXIT_CODE=$?
+    set -e
+
+    exit "$EXIT_CODE"
+}
+
+run_launch_game() {
+    load_settings
+
+    local raw_bin=""
+    if [[ -n "$CLI_BINARY" ]]; then
+        raw_bin="$CLI_BINARY"
+    else
+        raw_bin=$(choose_target_binary "$START_DIR") || exit 0
+    fi
+
+    [[ -f "$raw_bin" ]] || { echo "Invalid or cancelled binary: '${raw_bin:-}'" >&2; exit 1; }
+    local exec_path
+    exec_path="$(realpath "$raw_bin")"
+
+    if is_windows_script_or_exe "$exec_path"; then
+        run_proton_flow "$exec_path"
+    else
+        run_linux_flow "$exec_path"
+    fi
+}
+
+main() {
+    local action
+    action=$(choose_main_action) || exit 0
+
+    case "$action" in
+        link)
+            run_create_links
+            ;;
+        launch)
+            run_launch_game
+            ;;
+        *)
+            echo "Error: Unsupported action '$action'." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

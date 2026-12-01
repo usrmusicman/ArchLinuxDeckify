@@ -7,6 +7,8 @@
 
 BASEDIR="/opt/steamos-session"
 STEAMOS_SESSION_CONFIG="${HOME}/.config/steamos-session/steamos-session-config"
+BASE_MOUNT_DIR="/drives"
+DISK_WIZARD_TITLE="Systemd Drive Mount Wizard"
 
 # --------------------------
 # INITIALIZATION & ENVIRONMENT
@@ -105,6 +107,528 @@ gui_menu() {
             echo "${tags[$((choice-1))]}"
         fi
     fi
+}
+
+# --------------------------
+# DISK MANAGEMENT HELPERS (steamos-mount-wizard logic)
+# --------------------------
+
+require_disk_tools() {
+    for cmd in lsblk systemd-escape systemctl pkexec findmnt; do
+        if ! command -v "$cmd" &>/dev/null; then
+            echo "Error: Required command '$cmd' not found." >&2
+            return 1
+        fi
+    done
+}
+
+disk_gui_backend() {
+    if command -v kdialog &>/dev/null; then
+        echo "kdialog"
+    elif command -v zenity &>/dev/null; then
+        echo "zenity"
+    else
+        echo "Error: Neither 'kdialog' nor 'zenity' is installed for interactive disk dialogs." >&2
+        return 1
+    fi
+}
+
+disk_ui_msg() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local text="$1"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --msgbox "$text" 2>/dev/null || true
+    else
+        zenity --info --title="$DISK_WIZARD_TITLE" --text="$text" --width=460 2>/dev/null || true
+    fi
+}
+
+disk_ui_error() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local text="$1"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --error "$text" 2>/dev/null || true
+    else
+        zenity --error --title="$DISK_WIZARD_TITLE" --text="$text" --width=460 2>/dev/null || true
+    fi
+}
+
+disk_ui_yesno() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local text="$1"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --yesno "$text" 2>/dev/null
+    else
+        zenity --question --title="$DISK_WIZARD_TITLE" --text="$text" --width=500 2>/dev/null
+    fi
+}
+
+disk_ui_input() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local prompt="$1"
+    local default_val="$2"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --inputbox "$prompt" "$default_val" 2>/dev/null
+    else
+        zenity --entry --title="$DISK_WIZARD_TITLE" --text="$prompt" --entry-text="$default_val" --width=460 2>/dev/null
+    fi
+}
+
+disk_ui_checklist() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local prompt="$1"
+    shift
+    if [[ "$backend" == "kdialog" ]]; then
+        local raw
+        raw=$(kdialog --title "$DISK_WIZARD_TITLE" --checklist "$prompt" "$@" 2>/dev/null) || return 1
+        [[ -z "$raw" ]] && { echo ""; return 0; }
+        local arr=()
+        eval "arr=($raw)"
+        printf '%s\n' "${arr[*]}"
+    else
+        local zenity_args=()
+        while [[ $# -ge 3 ]]; do
+            local state_upper="FALSE"
+            [[ "${3^^}" == "ON" ]] && state_upper="TRUE"
+            zenity_args+=("$state_upper" "$1" "$2")
+            shift 3
+        done
+        local out
+        out=$(zenity --list --checklist --title="$DISK_WIZARD_TITLE" --text="$prompt" \
+            --column="Select" --column="Item" --column="Details" \
+            "${zenity_args[@]}" --separator=$'\n' --width=680 --height=360 2>/dev/null) || return 1
+        [[ -z "$out" ]] && { echo ""; return 0; }
+        local quoted=""
+        while IFS= read -r item; do
+            [[ -n "$item" ]] && quoted+="$(printf '%q ' "$item")"
+        done <<< "$out"
+        echo "${quoted% }"
+    fi
+}
+
+classify_media() {
+    local name="$1"
+    local rota="${2:-1}"
+    local tran="${3:-}"
+
+    if [[ -z "$tran" ]]; then
+        local pkname
+        pkname=$(lsblk -ndo PKNAME "/dev/$name" 2>/dev/null || true)
+        if [[ -n "$pkname" ]]; then
+            tran=$(lsblk -ndo TRAN "/dev/$pkname" 2>/dev/null || true)
+        fi
+    fi
+
+    if [[ "$tran" == "nvme" || "$name" == nvme* ]]; then
+        echo "nvme"
+    elif [[ "$rota" == "0" ]]; then
+        echo "sata_ssd"
+    else
+        echo "hdd"
+    fi
+}
+
+media_label_human() {
+    case "$1" in
+        nvme)     echo "NVMe" ;;
+        sata_ssd) echo "SATA SSD" ;;
+        hdd)      echo "HDD" ;;
+        *)        echo "Unknown" ;;
+    esac
+}
+
+get_mount_options() {
+    local fstype="$1"
+    local media="$2"
+    local uid gid
+    uid=$(id -u)
+    gid=$(id -g)
+
+    local opts="defaults,nofail"
+
+    case "$fstype" in
+        ext4|xfs)
+            case "$media" in
+                nvme|sata_ssd) opts+=",noatime" ;;
+                hdd)           opts+=",relatime" ;;
+            esac
+            ;;
+        btrfs)
+            case "$media" in
+                nvme|sata_ssd) opts+=",noatime,ssd,discard=async,compress=zstd:3" ;;
+                hdd)           opts+=",relatime,autodefrag,compress=zstd:3" ;;
+            esac
+            ;;
+        f2fs)
+            opts+=",noatime,discard,background_gc=on"
+            ;;
+        ntfs|ntfs3)
+            opts+=",uid=${uid},gid=${gid},dmask=022,fmask=133"
+            [[ "$media" == "nvme" || "$media" == "sata_ssd" ]] && opts+=",noatime"
+            ;;
+        vfat|exfat)
+            opts+=",uid=${uid},gid=${gid},dmask=022,fmask=133,iocharset=utf8"
+            [[ "$media" == "nvme" || "$media" == "sata_ssd" ]] && opts+=",noatime"
+            ;;
+        *)
+            [[ "$media" == "nvme" || "$media" == "sata_ssd" ]] && opts+=",noatime"
+            ;;
+    esac
+
+    echo "$opts"
+}
+
+default_mountpoint_for() {
+    local dev="$1"
+    local label="$2"
+    if [[ "$label" != "Unlabeled" && -n "$label" ]]; then
+        local sanitized
+        sanitized=$(echo "$label" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')
+        echo "${BASE_MOUNT_DIR}/${sanitized}"
+    else
+        echo "${BASE_MOUNT_DIR}/${dev}"
+    fi
+}
+
+normalize_mountpoint() {
+    local mp="$1"
+    [[ "$mp" != "/" ]] && mp="${mp%/}"
+    echo "$mp"
+}
+
+load_internal_partitions() {
+    DEV_UUID=()
+    DEV_FSTYPE=()
+    DEV_MEDIA=()
+    DEV_LABEL=()
+    DEV_SIZE=()
+    FOUND_DEVS=()
+
+    while IFS= read -r line; do
+        eval "$line"
+
+        [[ "${TYPE:-}" != "part" ]] && continue
+        [[ "${RM:-1}" != "0" ]] && continue
+        [[ "${HOTPLUG:-1}" != "0" ]] && continue
+        [[ -n "${MOUNTPOINT:-}" ]] && continue
+        [[ -z "${FSTYPE:-}" || "$FSTYPE" == "swap" || "$FSTYPE" == "crypto_LUKS" ]] && continue
+        [[ -z "${UUID:-}" ]] && continue
+
+        local media
+        media=$(classify_media "$NAME" "${ROTA:-1}" "${TRAN:-}")
+
+        FOUND_DEVS+=("$NAME")
+        DEV_UUID["$NAME"]="$UUID"
+        DEV_FSTYPE["$NAME"]="$FSTYPE"
+        DEV_MEDIA["$NAME"]="$media"
+        DEV_LABEL["$NAME"]="${LABEL:-Unlabeled}"
+        DEV_SIZE["$NAME"]="$SIZE"
+    done < <(lsblk -P -o NAME,TYPE,RM,HOTPLUG,MOUNTPOINT,FSTYPE,UUID,LABEL,SIZE,ROTA,TRAN)
+}
+
+load_managed_units() {
+    UNIT_WHERE=()
+    UNIT_SOURCE=()
+    FOUND_UNITS=()
+
+    for unit_path in /etc/systemd/system/*.mount; do
+        [[ -e "$unit_path" ]] || continue
+        local unit_name where_path source_dev
+        unit_name=$(basename "$unit_path")
+        where_path=$(awk -F= '/^Where=/{print substr($0, index($0, "=")+1); exit}' "$unit_path")
+        [[ -z "$where_path" ]] && continue
+        [[ "$where_path" == "$BASE_MOUNT_DIR" || "$where_path" == "${BASE_MOUNT_DIR}/"* ]] || continue
+
+        source_dev=$(findmnt -rn -o SOURCE --target "$where_path" 2>/dev/null || true)
+        [[ -z "$source_dev" ]] && source_dev=$(awk -F= '/^What=/{print substr($0, index($0, "=")+1); exit}' "$unit_path")
+
+        FOUND_UNITS+=("$unit_name")
+        UNIT_WHERE["$unit_name"]="$where_path"
+        UNIT_SOURCE["$unit_name"]="$source_dev"
+    done
+}
+
+run_mount_operation() {
+    require_disk_tools || return 1
+
+    local cli_mode="$1"
+    local assume_yes="$2"
+    shift 2
+    local req_targets=("$@")
+
+    declare -A DEV_UUID DEV_FSTYPE DEV_MEDIA DEV_LABEL DEV_SIZE
+    local FOUND_DEVS=()
+    load_internal_partitions
+
+    local SELECTED_DEVS=()
+
+    if [[ "$cli_mode" == "true" ]]; then
+        if [[ ${#req_targets[@]} -eq 0 ]]; then
+            echo "Error: Specify at least one --device for '--mount'." >&2
+            return 1
+        fi
+        for raw_dev in "${req_targets[@]}"; do
+            local clean_dev="${raw_dev#/dev/}"
+            if [[ -z "${DEV_UUID[$clean_dev]:-}" ]]; then
+                echo "Error: Partition '$raw_dev' is not an eligible unmounted internal partition." >&2
+                return 1
+            fi
+            SELECTED_DEVS+=("$clean_dev")
+        done
+    else
+        if [[ ${#FOUND_DEVS[@]} -eq 0 ]]; then
+            disk_ui_msg "No unmounted internal partitions with supported filesystems were found."
+            return 0
+        fi
+
+        local CHECKLIST_ITEMS=()
+        for dev in "${FOUND_DEVS[@]}"; do
+            local media_human
+            media_human=$(media_label_human "${DEV_MEDIA[$dev]}")
+            local desc="/dev/$dev | ${DEV_SIZE[$dev]} | ${DEV_FSTYPE[$dev]} | $media_human | Label: ${DEV_LABEL[$dev]}"
+            CHECKLIST_ITEMS+=("$dev" "$desc" "off")
+        done
+
+        local SELECTED_RAW
+        SELECTED_RAW=$(disk_ui_checklist "Select internal partitions to mount under ${BASE_MOUNT_DIR}:" "${CHECKLIST_ITEMS[@]}") || return 0
+        [[ -z "$SELECTED_RAW" ]] && { disk_ui_msg "No drives selected."; return 0; }
+        eval "SELECTED_DEVS=($SELECTED_RAW)"
+    fi
+
+    local UNITS_SUMMARY=""
+    local COMMANDS_TO_RUN="mkdir -p $(printf '%q' "$BASE_MOUNT_DIR") && "
+
+    for idx in "${!SELECTED_DEVS[@]}"; do
+        local dev="${SELECTED_DEVS[$idx]}"
+        local uuid="${DEV_UUID[$dev]}"
+        local fstype="${DEV_FSTYPE[$dev]}"
+        local media="${DEV_MEDIA[$dev]}"
+        local media_human
+        media_human=$(media_label_human "$media")
+        local label="${DEV_LABEL[$dev]}"
+        local size="${DEV_SIZE[$dev]}"
+
+        local mount_fstype="$fstype"
+        [[ "$fstype" == "ntfs" ]] && mount_fstype="ntfs3"
+
+        local default_mp
+        default_mp=$(default_mountpoint_for "$dev" "$label")
+        local MOUNTPOINT=""
+
+        if [[ "$cli_mode" == "true" ]]; then
+            if [[ -n "${CLI_MOUNTPOINT:-}" ]]; then
+                if [[ ${#SELECTED_DEVS[@]} -eq 1 ]]; then
+                    MOUNTPOINT="$CLI_MOUNTPOINT"
+                else
+                    MOUNTPOINT="${CLI_MOUNTPOINT%/}/${dev}"
+                fi
+            else
+                MOUNTPOINT="$default_mp"
+            fi
+        else
+            MOUNTPOINT=$(disk_ui_input "Enter target mount path for /dev/$dev ($size, $fstype, $media_human, Label: $label):" "$default_mp") || return 0
+        fi
+
+        MOUNTPOINT=$(normalize_mountpoint "$MOUNTPOINT")
+        if [[ -z "$MOUNTPOINT" || "$MOUNTPOINT" != /* ]]; then
+            local err_msg="Invalid mount path '$MOUNTPOINT'. Must start with '/'."
+            if [[ "$cli_mode" == "true" ]]; then echo "Error: $err_msg" >&2; else disk_ui_error "$err_msg"; fi
+            return 1
+        fi
+
+        local OPTIONS UNIT_NAME UNIT_PATH UNIT_CONTENT ENCODED_UNIT
+        OPTIONS=$(get_mount_options "$fstype" "$media")
+        UNIT_NAME=$(systemd-escape --path --suffix=mount "$MOUNTPOINT")
+        UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
+
+        UNITS_SUMMARY+="• /dev/$dev ($media_human, $fstype) -> $MOUNTPOINT\n  Unit: $UNIT_NAME\n  Options: $OPTIONS\n\n"
+
+        UNIT_CONTENT="[Unit]
+Description=Mount /dev/${dev} (${label}) at ${MOUNTPOINT}
+After=local-fs.target
+
+[Mount]
+What=UUID=${uuid}
+Where=${MOUNTPOINT}
+Type=${mount_fstype}
+Options=${OPTIONS}
+
+[Install]
+WantedBy=multi-user.target"
+
+        ENCODED_UNIT=$(printf '%s\n' "$UNIT_CONTENT" | base64 -w 0)
+        COMMANDS_TO_RUN+="mkdir -p $(printf '%q' "$MOUNTPOINT") && "
+        COMMANDS_TO_RUN+="echo '$ENCODED_UNIT' | base64 -d > $(printf '%q' "$UNIT_PATH") && "
+        COMMANDS_TO_RUN+="chmod 644 $(printf '%q' "$UNIT_PATH") && "
+        COMMANDS_TO_RUN+="systemctl daemon-reload && "
+        COMMANDS_TO_RUN+="systemctl enable --now $(printf '%q' "$UNIT_NAME") && "
+    done
+
+    COMMANDS_TO_RUN="${COMMANDS_TO_RUN% && }"
+
+    if [[ "$assume_yes" != "true" ]]; then
+        if [[ "$cli_mode" == "true" ]]; then
+            printf '%b\nProceed? [y/N] ' "$UNITS_SUMMARY"
+            read -r reply
+            [[ "${reply,,}" != "y" && "${reply,,}" != "yes" ]] && { echo "Aborted."; return 0; }
+        else
+            disk_ui_yesno "The following systemd mount units will be created, enabled, and mounted:\n\n${UNITS_SUMMARY}Proceed?" || return 0
+        fi
+    fi
+
+    if pkexec bash -c "$COMMANDS_TO_RUN"; then
+        if [[ "$cli_mode" == "true" ]]; then
+            echo "Mounted and enabled selected drive(s) under ${BASE_MOUNT_DIR}."
+        else
+            disk_ui_msg "All selected drives have been mounted under ${BASE_MOUNT_DIR} and enabled via systemd!"
+        fi
+    else
+        local fail_msg="Failed to apply one or more systemd mount units. Check 'journalctl -xe' for details."
+        if [[ "$cli_mode" == "true" ]]; then echo "Error: $fail_msg" >&2; else disk_ui_error "$fail_msg"; fi
+        return 1
+    fi
+}
+
+run_unmount_operation() {
+    require_disk_tools || return 1
+
+    local cli_mode="$1"
+    local assume_yes="$2"
+    shift 2
+    local req_units=("$@")
+
+    declare -A UNIT_WHERE UNIT_SOURCE
+    local FOUND_UNITS=()
+    load_managed_units
+
+    local SELECTED_UNITS=()
+
+    if [[ "$cli_mode" == "true" ]]; then
+        if [[ -n "${CLI_MOUNTPOINT:-}" ]]; then
+            local norm_mp
+            norm_mp=$(normalize_mountpoint "$CLI_MOUNTPOINT")
+            req_units+=("$(systemd-escape --path --suffix=mount "$norm_mp")")
+        fi
+        if [[ ${#req_units[@]} -eq 0 ]]; then
+            echo "Error: Specify --unit or --mountpoint for '--unmount'." >&2
+            return 1
+        fi
+        for raw_u in "${req_units[@]}"; do
+            local u_name="$raw_u"
+            [[ "$u_name" != *.mount ]] && u_name="${u_name}.mount"
+            if [[ ! -f "/etc/systemd/system/${u_name}" ]]; then
+                echo "Error: Systemd unit '/etc/systemd/system/${u_name}' does not exist." >&2
+                return 1
+            fi
+            [[ -z "${UNIT_WHERE[$u_name]:-}" ]] && UNIT_WHERE["$u_name"]=$(awk -F= '/^Where=/{print substr($0, index($0, "=")+1); exit}' "/etc/systemd/system/${u_name}")
+            SELECTED_UNITS+=("$u_name")
+        done
+    else
+        if [[ ${#FOUND_UNITS[@]} -eq 0 ]]; then
+            disk_ui_msg "No systemd .mount units under ${BASE_MOUNT_DIR} were found."
+            return 0
+        fi
+
+        local CHECKLIST_ITEMS=()
+        for u in "${FOUND_UNITS[@]}"; do
+            local desc="${UNIT_WHERE[$u]} | Source: ${UNIT_SOURCE[$u]} | Unit: $u"
+            CHECKLIST_ITEMS+=("$u" "$desc" "off")
+        done
+
+        local SELECTED_RAW
+        SELECTED_RAW=$(disk_ui_checklist "Select mounted systemd units under ${BASE_MOUNT_DIR} to unmount and remove:" "${CHECKLIST_ITEMS[@]}") || return 0
+        [[ -z "$SELECTED_RAW" ]] && { disk_ui_msg "No units selected."; return 0; }
+        eval "SELECTED_UNITS=($SELECTED_RAW)"
+    fi
+
+    local SUMMARY=""
+    local COMMANDS_TO_RUN=""
+
+    for unit_name in "${SELECTED_UNITS[@]}"; do
+        local where_path="${UNIT_WHERE[$unit_name]}"
+        local unit_path="/etc/systemd/system/${unit_name}"
+
+        SUMMARY+="• ${unit_name}\n  Mount path: ${where_path}\n  Action: disable --now, remove unit file, reload systemd\n\n"
+
+        COMMANDS_TO_RUN+="systemctl disable --now $(printf '%q' "$unit_name") ; "
+        COMMANDS_TO_RUN+="rm -f $(printf '%q' "$unit_path") && "
+    done
+
+    COMMANDS_TO_RUN+="systemctl daemon-reload"
+
+    if [[ "$assume_yes" != "true" ]]; then
+        if [[ "$cli_mode" == "true" ]]; then
+            printf '%b\nProceed? [y/N] ' "$SUMMARY"
+            read -r reply
+            [[ "${reply,,}" != "y" && "${reply,,}" != "yes" ]] && { echo "Aborted."; return 0; }
+        else
+            disk_ui_yesno "This will disable, unmount, and delete the following systemd units:\n\n${SUMMARY}Proceed?" || return 0
+        fi
+    fi
+
+    if pkexec bash -c "$COMMANDS_TO_RUN"; then
+        if [[ "$cli_mode" == "true" ]]; then
+            echo "Disabled, unmounted, and removed selected systemd unit(s)."
+        else
+            disk_ui_msg "Selected systemd mount units were disabled, unmounted, and removed."
+        fi
+    else
+        local fail_msg="Failed to unmount or remove one or more systemd units. Check 'systemctl status' or 'journalctl -xe'."
+        if [[ "$cli_mode" == "true" ]]; then echo "Error: $fail_msg" >&2; else disk_ui_error "$fail_msg"; fi
+        return 1
+    fi
+}
+
+print_disk_list() {
+    require_disk_tools || return 1
+
+    declare -A DEV_UUID DEV_FSTYPE DEV_MEDIA DEV_LABEL DEV_SIZE
+    local FOUND_DEVS=()
+    load_internal_partitions
+
+    echo "=== Eligible Unmounted Internal Partitions ==="
+    if [[ ${#FOUND_DEVS[@]} -eq 0 ]]; then
+        echo "  (none)"
+    else
+        for dev in "${FOUND_DEVS[@]}"; do
+            printf "  /dev/%-12s %-8s %-8s %-10s Label=%s UUID=%s\n" \
+                "$dev" "${DEV_SIZE[$dev]}" "${DEV_FSTYPE[$dev]}" \
+                "$(media_label_human "${DEV_MEDIA[$dev]}")" "${DEV_LABEL[$dev]}" "${DEV_UUID[$dev]}"
+        done
+    fi
+
+    declare -A UNIT_WHERE UNIT_SOURCE
+    local FOUND_UNITS=()
+    load_managed_units
+
+    echo ""
+    echo "=== Managed Systemd Mount Units (${BASE_MOUNT_DIR}) ==="
+    if [[ ${#FOUND_UNITS[@]} -eq 0 ]]; then
+        echo "  (none)"
+    else
+        for u in "${FOUND_UNITS[@]}"; do
+            printf "  %-32s Where=%-24s Source=%s\n" "$u" "${UNIT_WHERE[$u]}" "${UNIT_SOURCE[$u]}"
+        done
+    fi
+}
+
+do_disk_management_menu() {
+    local DISK_CHOICE
+    DISK_CHOICE=$(gui_menu "Disk Management" "Choose an action for internal drives (${BASE_MOUNT_DIR}):" \
+        "mount"   "Mount Drive (create systemd unit & mount into ${BASE_MOUNT_DIR})" \
+        "unmount" "Unmount Drive (disable --now & remove systemd unit)" \
+        "back"    "Back to Main Menu")
+
+    case "$DISK_CHOICE" in
+        mount)   run_mount_operation "false" "false" ;;
+        unmount) run_unmount_operation "false" "false" ;;
+        back|"") ;;
+    esac
 }
 
 # --------------------------
@@ -256,16 +780,13 @@ apply_system_profile() {
                 ;;
         esac
 
-        echo "export ENABLE_GAMESCOPE_WSI=1"
         if [[ "$profile" == "nvidia-foss" ]]; then
             echo "export PROTON_ENABLE_HDR=0"
         else
             echo "export PROTON_ENABLE_HDR=1"
         fi
         echo "export DXVK_HDR=1"
-        echo "export ENABLE_HDR_WSI=1"
         echo "export vblank_mode=0"
-        echo "export MESA_VK_WSI_PRESENT_MODE=mailbox"
         echo "export VKD3D_CONFIG=dxr"
         echo "export WINENTSYNC=1"
         echo "export PROTON_USE_NTSYNC=1"
@@ -321,6 +842,11 @@ uninstall_shortcut() {
 
 SCRIPT_PATH="$(readlink -f "$0")"
 RUN_GUI=true
+DISK_ACTION=""
+DISK_ASSUME_YES="false"
+CLI_MOUNTPOINT=""
+CLI_DEVICES=()
+CLI_UNITS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -354,17 +880,57 @@ while [[ $# -gt 0 ]]; do
             uninstall_shortcut
             shift
             ;;
+        --mount)
+            RUN_GUI=false
+            DISK_ACTION="mount"
+            shift
+            ;;
+        --unmount)
+            RUN_GUI=false
+            DISK_ACTION="unmount"
+            shift
+            ;;
+        --list-disks)
+            RUN_GUI=false
+            DISK_ACTION="list"
+            shift
+            ;;
+        -d|--device)
+            CLI_DEVICES+=("${2:-}")
+            shift 2
+            ;;
+        -m|--mountpoint)
+            CLI_MOUNTPOINT="${2:-}"
+            shift 2
+            ;;
+        -u|--unit)
+            CLI_UNITS+=("${2:-}")
+            shift 2
+            ;;
+        -y|--yes)
+            DISK_ASSUME_YES="true"
+            shift
+            ;;
         --help|-h)
             echo "Usage: $(basename "$0") [OPTIONS]"
             echo ""
-            echo "Options:"
+            echo "Session & Profile Options:"
             echo "  --gamepadui                Configure and switch to GamepadUI session"
             echo "  --normal                   Configure and switch to Normal session"
             echo "  --launch-gamepadui-shell   Launch GamepadUI Shell script"
             echo "  --profile <profile>        Switch system GPU profile (amd, fallback, intel, nvidia-foss, nvidia-prop, nvidia-hybrid)"
             echo "  --install-shortcut         Install application desktop shortcut"
             echo "  --uninstall-shortcut       Uninstall application desktop shortcut"
-            echo "  --help, -h             Show this help message"
+            echo ""
+            echo "Disk Management Options:"
+            echo "  --mount                    Mount internal partitions into ${BASE_MOUNT_DIR} via systemd units"
+            echo "  --unmount                  Disable --now, remove systemd unit, and unmount"
+            echo "  --list-disks               List eligible internal partitions and managed units under ${BASE_MOUNT_DIR}"
+            echo "  -d, --device <dev>         Partition to mount (repeatable)"
+            echo "  -m, --mountpoint <dir>     Target mount path or unit mountpoint"
+            echo "  -u, --unit <unit>          Systemd .mount unit to unmount/remove (repeatable)"
+            echo "  -y, --yes                  Skip confirmation prompt for disk actions"
+            echo "  --help, -h                 Show this help message"
             exit 0
             ;;
         *)
@@ -373,6 +939,22 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -z "$DISK_ACTION" && ( ${#CLI_DEVICES[@]} -gt 0 || -n "$CLI_MOUNTPOINT" ) ]]; then
+    RUN_GUI=false
+    DISK_ACTION="mount"
+elif [[ -z "$DISK_ACTION" && ${#CLI_UNITS[@]} -gt 0 ]]; then
+    RUN_GUI=false
+    DISK_ACTION="unmount"
+fi
+
+if [[ -n "$DISK_ACTION" ]]; then
+    case "$DISK_ACTION" in
+        mount)   run_mount_operation "true" "$DISK_ASSUME_YES" "${CLI_DEVICES[@]}"; exit $? ;;
+        unmount) run_unmount_operation "true" "$DISK_ASSUME_YES" "${CLI_UNITS[@]}"; exit $? ;;
+        list)    print_disk_list; exit $? ;;
+    esac
+fi
 
 if [ "$RUN_GUI" = false ]; then
     exit 0
@@ -386,6 +968,7 @@ while true; do
     CHOICE=$(gui_menu "SteamOS Session Manager" "Choose an option from the main menu:" \
         "toggle_sessions"    "Toggle Sessions" \
         "switch_profile"     "Switch System Profile" \
+        "disk_management"    "Disk Management" \
         "create_shortcut"    "Create Application Shortcut" \
         "launch_shell"       "Launch GamepadUI Shell" \
         "exit"               "Exit")
@@ -421,6 +1004,10 @@ while true; do
                 back|"")
                     ;;
             esac
+            ;;
+
+        disk_management)
+            do_disk_management_menu
             ;;
 
         create_shortcut)
