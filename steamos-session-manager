@@ -6,6 +6,7 @@
 # ==============================================================================
 
 BASEDIR="/opt/steamos-session"
+GAME_LAUNCHER="${BASEDIR}/steamos-game-launcher"
 STEAMOS_SESSION_CONFIG="${HOME}/.config/steamos-session/steamos-session-config"
 BASE_MOUNT_DIR="/drives"
 DISK_WIZARD_TITLE="Systemd Drive Mount Wizard"
@@ -682,7 +683,7 @@ do_normal() {
 }
 
 # --------------------------
-# LAUNCH GAMEPADUI SHELL LOGIC
+# LAUNCH GAMEPADUI SHELL & GAME LAUNCHER LOGIC
 # --------------------------
 
 do_launch_gamepadui_shell() {
@@ -691,6 +692,15 @@ do_launch_gamepadui_shell() {
         exec "$launcher"
     else
         echo "Error: steamos-session-launcher not found or not executable at $launcher" >&2
+        exit 1
+    fi
+}
+
+do_game_launcher() {
+    if [[ -x "$GAME_LAUNCHER" ]]; then
+        exec "$GAME_LAUNCHER"
+    else
+        echo "Error: steamos-game-launcher not found or not executable at $GAME_LAUNCHER" >&2
         exit 1
     fi
 }
@@ -865,6 +875,11 @@ while [[ $# -gt 0 ]]; do
             do_launch_gamepadui_shell
             shift
             ;;
+        --game-launcher)
+            RUN_GUI=false
+            do_game_launcher
+            shift
+            ;;
         --profile)
             RUN_GUI=false
             apply_system_profile "$2"
@@ -918,6 +933,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --gamepadui                Configure and switch to GamepadUI session"
             echo "  --normal                   Configure and switch to Normal session"
             echo "  --launch-gamepadui-shell   Launch GamepadUI Shell script"
+            echo "  --game-launcher            Launch SteamOS Game Launcher script"
             echo "  --profile <profile>        Switch system GPU profile (amd, fallback, intel, nvidia-foss, nvidia-prop, nvidia-hybrid)"
             echo "  --install-shortcut         Install application desktop shortcut"
             echo "  --uninstall-shortcut       Uninstall application desktop shortcut"
@@ -971,6 +987,7 @@ while true; do
         "disk_management"    "Disk Management" \
         "create_shortcut"    "Create Application Shortcut" \
         "launch_shell"       "Launch GamepadUI Shell" \
+        "game_launcher"      "Game Launcher" \
         "exit"               "Exit")
 
     case "$CHOICE" in
@@ -1025,6 +1042,10 @@ while true; do
 
         launch_shell)
             launch_in_terminal "'$SCRIPT_PATH' --launch-gamepadui-shell" "Launch GamepadUI Shell"
+            ;;
+
+        game_launcher)
+            launch_in_terminal "'$SCRIPT_PATH' --game-launcher" "Game Launcher"
             ;;
 
         exit|"")
