@@ -1,981 +1,1057 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
-SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
+# ==============================================================================
+# SteamOS Session Manager
+# Styled after pipewire-control-gui with Session Toggling & Profile Switching
+# ==============================================================================
 
-# Shared & default paths
-STEAM_ROOT_DIR="${STEAM_ROOT_DIR:-$HOME/.local/share/Steam}"
-COMPAT_TOOLS_DIR="${COMPAT_TOOLS_DIR:-$STEAM_ROOT_DIR/compatibilitytools.d}"
-STEAMAPPS_COMMON_DIR="${STEAMAPPS_COMMON_DIR:-$STEAM_ROOT_DIR/steamapps/common}"
-PREFIXES_BASE_DIR="${PREFIXES_BASE_DIR:-$HOME/.proton_prefixes}"
-STEAMOS_SESSION_CONFIG="${STEAMOS_SESSION_CONFIG:-$HOME/.config/steamos-session/steamos-session-config}"
-LAUNCHPAD_SETTINGS_FILE="${LAUNCHPAD_SETTINGS_FILE:-$HOME/.config/steamos-launchpad/steamos-launchpad-settings.sh}"
-START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
-DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
+BASEDIR="/opt/steamos-session"
+GAME_LAUNCHER="${BASEDIR}/steamos-game-launcher"
+STEAMOS_SESSION_CONFIG="${HOME}/.config/steamos-session/steamos-session-config"
+BASE_MOUNT_DIR="/drives"
+DISK_WIZARD_TITLE="Systemd Drive Mount Wizard"
 
-CREATE_PFX_SENTINEL="__CREATE_NEW_PREFIX__"
-NO_RUNTIME_SENTINEL="__NO_RUNTIME__"
+# --------------------------
+# INITIALIZATION & ENVIRONMENT
+# --------------------------
 
-# CLI arguments
-CLI_ACTION=""
-CLI_ROOT_SOURCE_PATH=""
-CLI_BINARY=""
-CLI_RUNTIME=""
-CLI_NO_RUNTIME=0
-CLI_PROTON_DIR=""
-CLI_PREFIX_DIR=""
-CLI_CREATE_PFX=""
-EXTRA_ARGS=()
+if [[ -z "$TERM" || "$TERM" == "unknown" ]]; then
+    export TERM=linux
+fi
 
-show_help() {
-    cat <<EOF
-Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
+REAL_USER="${SUDO_USER:-$USER}"
+REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+REAL_HOME="${REAL_HOME:-/home/$REAL_USER}"
 
-Unified SteamOS launcher and link manager.
+CYN='\033[0;36m'
+NC='\033[0m'
 
-General Options:
-  --action <launch|link>    Skip initial dialog and run 'launch' or 'link'
-  -h, --help                Show this help message and exit
+# --------------------------
+# TERMINAL DISPATCH HELPER (For Root/Sudo Actions)
+# --------------------------
 
-Create Links Options:
-  --root-source-path <dir>  Source root directory for link creation
+launch_in_terminal() {
+    local cmd="$1"
+    local title="${2:-SteamOS Session Action}"
 
-Launch Game Options:
-  -b, --binary <path>       Full path to target binary/script or .exe/.bat/.cmd
-  -r, --runtime <path>      Full path to Steam Linux Runtime entrypoint script
-      --no-runtime          Run Linux binary directly without a Steam Runtime
-  -p, --proton <dir>        Full path to Proton version root directory
-  -d, --prefix <dir>        Full path to existing Proton prefix root directory
-      --create-pfx <dir>    Full path for a new Proton prefix root directory
+    local tmp_script
+    tmp_script=$(mktemp /tmp/session_mgr_XXXXXX.sh)
+    chmod +x "$tmp_script"
+
+    cat << EOF > "$tmp_script"
+#!/usr/bin/env bash
+echo -e "${CYN}============================================================${NC}"
+echo -e "${CYN} SteamOS Session Manager: $title ${NC}"
+echo -e "${CYN}============================================================${NC}\n"
+$cmd
+echo ""
+read -p "Press [Enter] to close this window..."
 EOF
+
+    if command -v xdg-terminal-exec &>/dev/null; then
+        xdg-terminal-exec "$tmp_script"
+    elif command -v ptyxis &>/dev/null; then
+        ptyxis -- "$tmp_script"
+    elif command -v konsole &>/dev/null; then
+        konsole -e "$tmp_script"
+    elif command -v gnome-terminal &>/dev/null; then
+        gnome-terminal -- "$tmp_script"
+    elif command -v xfce4-terminal &>/dev/null; then
+        xfce4-terminal -e "$tmp_script"
+    elif command -v alacritty &>/dev/null; then
+        alacritty -e "$tmp_script"
+    elif command -v kitty &>/dev/null; then
+        kitty "$tmp_script"
+    elif command -v xterm &>/dev/null; then
+        xterm -e "$tmp_script"
+    else
+        bash "$tmp_script"
+    fi
+
+    ( sleep 5 && rm -f "$tmp_script" ) &
 }
+
+# --------------------------
+# GUI MENU WRAPPER (kdialog -> zenity -> fallback text)
+# --------------------------
+
+gui_menu() {
+    local title="$1"
+    local prompt="$2"
+    shift 2
+
+    if command -v kdialog &>/dev/null; then
+        kdialog --title "$title" --menu "$prompt" "$@" 2>/dev/null
+    elif command -v zenity &>/dev/null; then
+        local zen_args=()
+        while [[ $# -gt 0 ]]; do
+            zen_args+=("$1" "$2")
+            shift 2
+        done
+        zenity --list --title="$title" --text="$prompt" --column="ID" --column="Option" --hide-column=1 "${zen_args[@]}" 2>/dev/null
+    else
+        echo -e "\n=== $title ==="
+        echo -e "$prompt\n"
+        local options=()
+        local tags=()
+        local i=1
+        while [[ $# -gt 0 ]]; do
+            tags+=("$1")
+            options+=("$2")
+            echo "$i) $2"
+            shift 2
+            ((i++))
+        done
+        echo ""
+        read -p "Select choice [1-${#options[@]}]: " choice
+        if [[ "$choice" -ge 1 && "$choice" -le "${#options[@]}" ]]; then
+            echo "${tags[$((choice-1))]}"
+        fi
+    fi
+}
+
+# --------------------------
+# DISK MANAGEMENT HELPERS (steamos-mount-wizard logic)
+# --------------------------
+
+require_disk_tools() {
+    for cmd in lsblk systemd-escape systemctl pkexec findmnt; do
+        if ! command -v "$cmd" &>/dev/null; then
+            echo "Error: Required command '$cmd' not found." >&2
+            return 1
+        fi
+    done
+}
+
+disk_gui_backend() {
+    if command -v kdialog &>/dev/null; then
+        echo "kdialog"
+    elif command -v zenity &>/dev/null; then
+        echo "zenity"
+    else
+        echo "Error: Neither 'kdialog' nor 'zenity' is installed for interactive disk dialogs." >&2
+        return 1
+    fi
+}
+
+disk_ui_msg() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local text="$1"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --msgbox "$text" 2>/dev/null || true
+    else
+        zenity --info --title="$DISK_WIZARD_TITLE" --text="$text" --width=460 2>/dev/null || true
+    fi
+}
+
+disk_ui_error() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local text="$1"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --error "$text" 2>/dev/null || true
+    else
+        zenity --error --title="$DISK_WIZARD_TITLE" --text="$text" --width=460 2>/dev/null || true
+    fi
+}
+
+disk_ui_yesno() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local text="$1"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --yesno "$text" 2>/dev/null
+    else
+        zenity --question --title="$DISK_WIZARD_TITLE" --text="$text" --width=500 2>/dev/null
+    fi
+}
+
+disk_ui_input() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local prompt="$1"
+    local default_val="$2"
+    if [[ "$backend" == "kdialog" ]]; then
+        kdialog --title "$DISK_WIZARD_TITLE" --inputbox "$prompt" "$default_val" 2>/dev/null
+    else
+        zenity --entry --title="$DISK_WIZARD_TITLE" --text="$prompt" --entry-text="$default_val" --width=460 2>/dev/null
+    fi
+}
+
+disk_ui_checklist() {
+    local backend
+    backend=$(disk_gui_backend) || return 1
+    local prompt="$1"
+    shift
+    if [[ "$backend" == "kdialog" ]]; then
+        local raw
+        raw=$(kdialog --title "$DISK_WIZARD_TITLE" --checklist "$prompt" "$@" 2>/dev/null) || return 1
+        [[ -z "$raw" ]] && { echo ""; return 0; }
+        local arr=()
+        eval "arr=($raw)"
+        printf '%s\n' "${arr[*]}"
+    else
+        local zenity_args=()
+        while [[ $# -ge 3 ]]; do
+            local state_upper="FALSE"
+            [[ "${3^^}" == "ON" ]] && state_upper="TRUE"
+            zenity_args+=("$state_upper" "$1" "$2")
+            shift 3
+        done
+        local out
+        out=$(zenity --list --checklist --title="$DISK_WIZARD_TITLE" --text="$prompt" \
+            --column="Select" --column="Item" --column="Details" \
+            "${zenity_args[@]}" --separator=$'\n' --width=680 --height=360 2>/dev/null) || return 1
+        [[ -z "$out" ]] && { echo ""; return 0; }
+        local quoted=""
+        while IFS= read -r item; do
+            [[ -n "$item" ]] && quoted+="$(printf '%q ' "$item")"
+        done <<< "$out"
+        echo "${quoted% }"
+    fi
+}
+
+classify_media() {
+    local name="$1"
+    local rota="${2:-1}"
+    local tran="${3:-}"
+
+    if [[ -z "$tran" ]]; then
+        local pkname
+        pkname=$(lsblk -ndo PKNAME "/dev/$name" 2>/dev/null || true)
+        if [[ -n "$pkname" ]]; then
+            tran=$(lsblk -ndo TRAN "/dev/$pkname" 2>/dev/null || true)
+        fi
+    fi
+
+    if [[ "$tran" == "nvme" || "$name" == nvme* ]]; then
+        echo "nvme"
+    elif [[ "$rota" == "0" ]]; then
+        echo "sata_ssd"
+    else
+        echo "hdd"
+    fi
+}
+
+media_label_human() {
+    case "$1" in
+        nvme)     echo "NVMe" ;;
+        sata_ssd) echo "SATA SSD" ;;
+        hdd)      echo "HDD" ;;
+        *)        echo "Unknown" ;;
+    esac
+}
+
+get_mount_options() {
+    local fstype="$1"
+    local media="$2"
+    local uid gid
+    uid=$(id -u)
+    gid=$(id -g)
+
+    local opts="defaults,nofail"
+
+    case "$fstype" in
+        ext4|xfs)
+            case "$media" in
+                nvme|sata_ssd) opts+=",noatime" ;;
+                hdd)           opts+=",relatime" ;;
+            esac
+            ;;
+        btrfs)
+            case "$media" in
+                nvme|sata_ssd) opts+=",noatime,ssd,discard=async,compress=zstd:3" ;;
+                hdd)           opts+=",relatime,autodefrag,compress=zstd:3" ;;
+            esac
+            ;;
+        f2fs)
+            opts+=",noatime,discard,background_gc=on"
+            ;;
+        ntfs|ntfs3)
+            opts+=",uid=${uid},gid=${gid},dmask=022,fmask=133"
+            [[ "$media" == "nvme" || "$media" == "sata_ssd" ]] && opts+=",noatime"
+            ;;
+        vfat|exfat)
+            opts+=",uid=${uid},gid=${gid},dmask=022,fmask=133,iocharset=utf8"
+            [[ "$media" == "nvme" || "$media" == "sata_ssd" ]] && opts+=",noatime"
+            ;;
+        *)
+            [[ "$media" == "nvme" || "$media" == "sata_ssd" ]] && opts+=",noatime"
+            ;;
+    esac
+
+    echo "$opts"
+}
+
+default_mountpoint_for() {
+    local dev="$1"
+    local label="$2"
+    if [[ "$label" != "Unlabeled" && -n "$label" ]]; then
+        local sanitized
+        sanitized=$(echo "$label" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9_-' '-')
+        echo "${BASE_MOUNT_DIR}/${sanitized}"
+    else
+        echo "${BASE_MOUNT_DIR}/${dev}"
+    fi
+}
+
+normalize_mountpoint() {
+    local mp="$1"
+    [[ "$mp" != "/" ]] && mp="${mp%/}"
+    echo "$mp"
+}
+
+load_internal_partitions() {
+    DEV_UUID=()
+    DEV_FSTYPE=()
+    DEV_MEDIA=()
+    DEV_LABEL=()
+    DEV_SIZE=()
+    FOUND_DEVS=()
+
+    while IFS= read -r line; do
+        eval "$line"
+
+        [[ "${TYPE:-}" != "part" ]] && continue
+        [[ "${RM:-1}" != "0" ]] && continue
+        [[ "${HOTPLUG:-1}" != "0" ]] && continue
+        [[ -n "${MOUNTPOINT:-}" ]] && continue
+        [[ -z "${FSTYPE:-}" || "$FSTYPE" == "swap" || "$FSTYPE" == "crypto_LUKS" ]] && continue
+        [[ -z "${UUID:-}" ]] && continue
+
+        local media
+        media=$(classify_media "$NAME" "${ROTA:-1}" "${TRAN:-}")
+
+        FOUND_DEVS+=("$NAME")
+        DEV_UUID["$NAME"]="$UUID"
+        DEV_FSTYPE["$NAME"]="$FSTYPE"
+        DEV_MEDIA["$NAME"]="$media"
+        DEV_LABEL["$NAME"]="${LABEL:-Unlabeled}"
+        DEV_SIZE["$NAME"]="$SIZE"
+    done < <(lsblk -P -o NAME,TYPE,RM,HOTPLUG,MOUNTPOINT,FSTYPE,UUID,LABEL,SIZE,ROTA,TRAN)
+}
+
+load_managed_units() {
+    UNIT_WHERE=()
+    UNIT_SOURCE=()
+    FOUND_UNITS=()
+
+    for unit_path in /etc/systemd/system/*.mount; do
+        [[ -e "$unit_path" ]] || continue
+        local unit_name where_path source_dev
+        unit_name=$(basename "$unit_path")
+        where_path=$(awk -F= '/^Where=/{print substr($0, index($0, "=")+1); exit}' "$unit_path")
+        [[ -z "$where_path" ]] && continue
+        [[ "$where_path" == "$BASE_MOUNT_DIR" || "$where_path" == "${BASE_MOUNT_DIR}/"* ]] || continue
+
+        source_dev=$(findmnt -rn -o SOURCE --target "$where_path" 2>/dev/null || true)
+        [[ -z "$source_dev" ]] && source_dev=$(awk -F= '/^What=/{print substr($0, index($0, "=")+1); exit}' "$unit_path")
+
+        FOUND_UNITS+=("$unit_name")
+        UNIT_WHERE["$unit_name"]="$where_path"
+        UNIT_SOURCE["$unit_name"]="$source_dev"
+    done
+}
+
+run_mount_operation() {
+    require_disk_tools || return 1
+
+    local cli_mode="$1"
+    local assume_yes="$2"
+    shift 2
+    local req_targets=("$@")
+
+    declare -A DEV_UUID DEV_FSTYPE DEV_MEDIA DEV_LABEL DEV_SIZE
+    local FOUND_DEVS=()
+    load_internal_partitions
+
+    local SELECTED_DEVS=()
+
+    if [[ "$cli_mode" == "true" ]]; then
+        if [[ ${#req_targets[@]} -eq 0 ]]; then
+            echo "Error: Specify at least one --device for '--mount'." >&2
+            return 1
+        fi
+        for raw_dev in "${req_targets[@]}"; do
+            local clean_dev="${raw_dev#/dev/}"
+            if [[ -z "${DEV_UUID[$clean_dev]:-}" ]]; then
+                echo "Error: Partition '$raw_dev' is not an eligible unmounted internal partition." >&2
+                return 1
+            fi
+            SELECTED_DEVS+=("$clean_dev")
+        done
+    else
+        if [[ ${#FOUND_DEVS[@]} -eq 0 ]]; then
+            disk_ui_msg "No unmounted internal partitions with supported filesystems were found."
+            return 0
+        fi
+
+        local CHECKLIST_ITEMS=()
+        for dev in "${FOUND_DEVS[@]}"; do
+            local media_human
+            media_human=$(media_label_human "${DEV_MEDIA[$dev]}")
+            local desc="/dev/$dev | ${DEV_SIZE[$dev]} | ${DEV_FSTYPE[$dev]} | $media_human | Label: ${DEV_LABEL[$dev]}"
+            CHECKLIST_ITEMS+=("$dev" "$desc" "off")
+        done
+
+        local SELECTED_RAW
+        SELECTED_RAW=$(disk_ui_checklist "Select internal partitions to mount under ${BASE_MOUNT_DIR}:" "${CHECKLIST_ITEMS[@]}") || return 0
+        [[ -z "$SELECTED_RAW" ]] && { disk_ui_msg "No drives selected."; return 0; }
+        eval "SELECTED_DEVS=($SELECTED_RAW)"
+    fi
+
+    local UNITS_SUMMARY=""
+    local COMMANDS_TO_RUN="mkdir -p $(printf '%q' "$BASE_MOUNT_DIR") && "
+
+    for idx in "${!SELECTED_DEVS[@]}"; do
+        local dev="${SELECTED_DEVS[$idx]}"
+        local uuid="${DEV_UUID[$dev]}"
+        local fstype="${DEV_FSTYPE[$dev]}"
+        local media="${DEV_MEDIA[$dev]}"
+        local media_human
+        media_human=$(media_label_human "$media")
+        local label="${DEV_LABEL[$dev]}"
+        local size="${DEV_SIZE[$dev]}"
+
+        local mount_fstype="$fstype"
+        [[ "$fstype" == "ntfs" ]] && mount_fstype="ntfs3"
+
+        local default_mp
+        default_mp=$(default_mountpoint_for "$dev" "$label")
+        local MOUNTPOINT=""
+
+        if [[ "$cli_mode" == "true" ]]; then
+            if [[ -n "${CLI_MOUNTPOINT:-}" ]]; then
+                if [[ ${#SELECTED_DEVS[@]} -eq 1 ]]; then
+                    MOUNTPOINT="$CLI_MOUNTPOINT"
+                else
+                    MOUNTPOINT="${CLI_MOUNTPOINT%/}/${dev}"
+                fi
+            else
+                MOUNTPOINT="$default_mp"
+            fi
+        else
+            MOUNTPOINT=$(disk_ui_input "Enter target mount path for /dev/$dev ($size, $fstype, $media_human, Label: $label):" "$default_mp") || return 0
+        fi
+
+        MOUNTPOINT=$(normalize_mountpoint "$MOUNTPOINT")
+        if [[ -z "$MOUNTPOINT" || "$MOUNTPOINT" != /* ]]; then
+            local err_msg="Invalid mount path '$MOUNTPOINT'. Must start with '/'."
+            if [[ "$cli_mode" == "true" ]]; then echo "Error: $err_msg" >&2; else disk_ui_error "$err_msg"; fi
+            return 1
+        fi
+
+        local OPTIONS UNIT_NAME UNIT_PATH UNIT_CONTENT ENCODED_UNIT
+        OPTIONS=$(get_mount_options "$fstype" "$media")
+        UNIT_NAME=$(systemd-escape --path --suffix=mount "$MOUNTPOINT")
+        UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
+
+        UNITS_SUMMARY+="• /dev/$dev ($media_human, $fstype) -> $MOUNTPOINT\n  Unit: $UNIT_NAME\n  Options: $OPTIONS\n\n"
+
+        UNIT_CONTENT="[Unit]
+Description=Mount /dev/${dev} (${label}) at ${MOUNTPOINT}
+After=local-fs.target
+
+[Mount]
+What=UUID=${uuid}
+Where=${MOUNTPOINT}
+Type=${mount_fstype}
+Options=${OPTIONS}
+
+[Install]
+WantedBy=multi-user.target"
+
+        ENCODED_UNIT=$(printf '%s\n' "$UNIT_CONTENT" | base64 -w 0)
+        COMMANDS_TO_RUN+="mkdir -p $(printf '%q' "$MOUNTPOINT") && "
+        COMMANDS_TO_RUN+="echo '$ENCODED_UNIT' | base64 -d > $(printf '%q' "$UNIT_PATH") && "
+        COMMANDS_TO_RUN+="chmod 644 $(printf '%q' "$UNIT_PATH") && "
+        COMMANDS_TO_RUN+="systemctl daemon-reload && "
+        COMMANDS_TO_RUN+="systemctl enable --now $(printf '%q' "$UNIT_NAME") && "
+    done
+
+    COMMANDS_TO_RUN="${COMMANDS_TO_RUN% && }"
+
+    if [[ "$assume_yes" != "true" ]]; then
+        if [[ "$cli_mode" == "true" ]]; then
+            printf '%b\nProceed? [y/N] ' "$UNITS_SUMMARY"
+            read -r reply
+            [[ "${reply,,}" != "y" && "${reply,,}" != "yes" ]] && { echo "Aborted."; return 0; }
+        else
+            disk_ui_yesno "The following systemd mount units will be created, enabled, and mounted:\n\n${UNITS_SUMMARY}Proceed?" || return 0
+        fi
+    fi
+
+    if pkexec bash -c "$COMMANDS_TO_RUN"; then
+        if [[ "$cli_mode" == "true" ]]; then
+            echo "Mounted and enabled selected drive(s) under ${BASE_MOUNT_DIR}."
+        else
+            disk_ui_msg "All selected drives have been mounted under ${BASE_MOUNT_DIR} and enabled via systemd!"
+        fi
+    else
+        local fail_msg="Failed to apply one or more systemd mount units. Check 'journalctl -xe' for details."
+        if [[ "$cli_mode" == "true" ]]; then echo "Error: $fail_msg" >&2; else disk_ui_error "$fail_msg"; fi
+        return 1
+    fi
+}
+
+run_unmount_operation() {
+    require_disk_tools || return 1
+
+    local cli_mode="$1"
+    local assume_yes="$2"
+    shift 2
+    local req_units=("$@")
+
+    declare -A UNIT_WHERE UNIT_SOURCE
+    local FOUND_UNITS=()
+    load_managed_units
+
+    local SELECTED_UNITS=()
+
+    if [[ "$cli_mode" == "true" ]]; then
+        if [[ -n "${CLI_MOUNTPOINT:-}" ]]; then
+            local norm_mp
+            norm_mp=$(normalize_mountpoint "$CLI_MOUNTPOINT")
+            req_units+=("$(systemd-escape --path --suffix=mount "$norm_mp")")
+        fi
+        if [[ ${#req_units[@]} -eq 0 ]]; then
+            echo "Error: Specify --unit or --mountpoint for '--unmount'." >&2
+            return 1
+        fi
+        for raw_u in "${req_units[@]}"; do
+            local u_name="$raw_u"
+            [[ "$u_name" != *.mount ]] && u_name="${u_name}.mount"
+            if [[ ! -f "/etc/systemd/system/${u_name}" ]]; then
+                echo "Error: Systemd unit '/etc/systemd/system/${u_name}' does not exist." >&2
+                return 1
+            fi
+            [[ -z "${UNIT_WHERE[$u_name]:-}" ]] && UNIT_WHERE["$u_name"]=$(awk -F= '/^Where=/{print substr($0, index($0, "=")+1); exit}' "/etc/systemd/system/${u_name}")
+            SELECTED_UNITS+=("$u_name")
+        done
+    else
+        if [[ ${#FOUND_UNITS[@]} -eq 0 ]]; then
+            disk_ui_msg "No systemd .mount units under ${BASE_MOUNT_DIR} were found."
+            return 0
+        fi
+
+        local CHECKLIST_ITEMS=()
+        for u in "${FOUND_UNITS[@]}"; do
+            local desc="${UNIT_WHERE[$u]} | Source: ${UNIT_SOURCE[$u]} | Unit: $u"
+            CHECKLIST_ITEMS+=("$u" "$desc" "off")
+        done
+
+        local SELECTED_RAW
+        SELECTED_RAW=$(disk_ui_checklist "Select mounted systemd units under ${BASE_MOUNT_DIR} to unmount and remove:" "${CHECKLIST_ITEMS[@]}") || return 0
+        [[ -z "$SELECTED_RAW" ]] && { disk_ui_msg "No units selected."; return 0; }
+        eval "SELECTED_UNITS=($SELECTED_RAW)"
+    fi
+
+    local SUMMARY=""
+    local COMMANDS_TO_RUN=""
+
+    for unit_name in "${SELECTED_UNITS[@]}"; do
+        local where_path="${UNIT_WHERE[$unit_name]}"
+        local unit_path="/etc/systemd/system/${unit_name}"
+
+        SUMMARY+="• ${unit_name}\n  Mount path: ${where_path}\n  Action: disable --now, remove unit file, reload systemd\n\n"
+
+        COMMANDS_TO_RUN+="systemctl disable --now $(printf '%q' "$unit_name") ; "
+        COMMANDS_TO_RUN+="rm -f $(printf '%q' "$unit_path") && "
+    done
+
+    COMMANDS_TO_RUN+="systemctl daemon-reload"
+
+    if [[ "$assume_yes" != "true" ]]; then
+        if [[ "$cli_mode" == "true" ]]; then
+            printf '%b\nProceed? [y/N] ' "$SUMMARY"
+            read -r reply
+            [[ "${reply,,}" != "y" && "${reply,,}" != "yes" ]] && { echo "Aborted."; return 0; }
+        else
+            disk_ui_yesno "This will disable, unmount, and delete the following systemd units:\n\n${SUMMARY}Proceed?" || return 0
+        fi
+    fi
+
+    if pkexec bash -c "$COMMANDS_TO_RUN"; then
+        if [[ "$cli_mode" == "true" ]]; then
+            echo "Disabled, unmounted, and removed selected systemd unit(s)."
+        else
+            disk_ui_msg "Selected systemd mount units were disabled, unmounted, and removed."
+        fi
+    else
+        local fail_msg="Failed to unmount or remove one or more systemd units. Check 'systemctl status' or 'journalctl -xe'."
+        if [[ "$cli_mode" == "true" ]]; then echo "Error: $fail_msg" >&2; else disk_ui_error "$fail_msg"; fi
+        return 1
+    fi
+}
+
+print_disk_list() {
+    require_disk_tools || return 1
+
+    declare -A DEV_UUID DEV_FSTYPE DEV_MEDIA DEV_LABEL DEV_SIZE
+    local FOUND_DEVS=()
+    load_internal_partitions
+
+    echo "=== Eligible Unmounted Internal Partitions ==="
+    if [[ ${#FOUND_DEVS[@]} -eq 0 ]]; then
+        echo "  (none)"
+    else
+        for dev in "${FOUND_DEVS[@]}"; do
+            printf "  /dev/%-12s %-8s %-8s %-10s Label=%s UUID=%s\n" \
+                "$dev" "${DEV_SIZE[$dev]}" "${DEV_FSTYPE[$dev]}" \
+                "$(media_label_human "${DEV_MEDIA[$dev]}")" "${DEV_LABEL[$dev]}" "${DEV_UUID[$dev]}"
+        done
+    fi
+
+    declare -A UNIT_WHERE UNIT_SOURCE
+    local FOUND_UNITS=()
+    load_managed_units
+
+    echo ""
+    echo "=== Managed Systemd Mount Units (${BASE_MOUNT_DIR}) ==="
+    if [[ ${#FOUND_UNITS[@]} -eq 0 ]]; then
+        echo "  (none)"
+    else
+        for u in "${FOUND_UNITS[@]}"; do
+            printf "  %-32s Where=%-24s Source=%s\n" "$u" "${UNIT_WHERE[$u]}" "${UNIT_SOURCE[$u]}"
+        done
+    fi
+}
+
+do_disk_management_menu() {
+    local DISK_CHOICE
+    DISK_CHOICE=$(gui_menu "Disk Management" "Choose an action for internal drives (${BASE_MOUNT_DIR}):" \
+        "mount"   "Mount Drive (create systemd unit & mount into ${BASE_MOUNT_DIR})" \
+        "unmount" "Unmount Drive (disable --now & remove systemd unit)" \
+        "back"    "Back to Main Menu")
+
+    case "$DISK_CHOICE" in
+        mount)   run_mount_operation "false" "false" ;;
+        unmount) run_unmount_operation "false" "false" ;;
+        back|"") ;;
+    esac
+}
+
+# --------------------------
+# SESSION TOGGLE LOGIC [--gamepadui / --normal]
+# --------------------------
+
+do_gamepadui() {
+    cp "${BASEDIR}/config/bash/.bash_profile.gamepadui" "${REAL_HOME}/.bash_profile"
+    if [[ -x "/usr/bin/plasmalogin" ]]; then
+        sudo systemctl mask plasmalogin.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/gdm" ]]; then
+        sudo systemctl mask gdm.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/lightdm" ]]; then
+        sudo systemctl mask lightdm.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/sddm" ]]; then
+        sudo systemctl mask sddm.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    else
+        echo -e "Display session manager not supported"
+    fi
+}
+
+do_normal() {
+    cp "${BASEDIR}/config/bash/.bash_profile.normal" "${REAL_HOME}/.bash_profile"
+    if [[ -x "/usr/bin/plasmalogin" ]]; then
+        sudo systemctl unmask plasmalogin.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/gdm" ]]; then
+        sudo systemctl unmask gdm.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/lightdm" ]]; then
+        sudo systemctl unmask lightdm.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/sddm" ]]; then
+        sudo systemctl unmask sddm.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    else
+        echo -e "Display session manager not supported"
+    fi
+}
+
+# --------------------------
+# LAUNCH GAMEPADUI SHELL & GAME LAUNCHER LOGIC
+# --------------------------
+
+do_launch_gamepadui_shell() {
+    local launcher="${BASEDIR}/steamos-session-launcher"
+    if [[ -x "$launcher" ]]; then
+        exec "$launcher"
+    else
+        echo "Error: steamos-session-launcher not found or not executable at $launcher" >&2
+        exit 1
+    fi
+}
+
+do_game_launcher() {
+    if [[ -x "$GAME_LAUNCHER" ]]; then
+        exec "$GAME_LAUNCHER"
+    else
+        echo "Error: steamos-game-launcher not found or not executable at $GAME_LAUNCHER" >&2
+        exit 1
+    fi
+}
+
+# --------------------------
+# SYSTEM PROFILE SWITCHER LOGIC
+# --------------------------
+
+apply_system_profile() {
+    local profile="${1:-}"
+    profile="${profile,,}"
+
+    if [[ -z "$profile" ]]; then
+        echo "Error: Please specify a hardware profile target." >&2
+        echo "Available choices: amd, fallback, intel, nvidia-foss, nvidia-prop, nvidia-hybrid" >&2
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$STEAMOS_SESSION_CONFIG")"
+
+    {
+        echo "#!/usr/bin/env bash"
+        echo "# Generated by SteamOS Session Manager"
+        echo ""
+        echo "# ------------------------------------------------"
+        echo "# MONITOR & UPSCALING & POWER & RTIRQ PRIO & AUDIO"
+        echo "# ------------------------------------------------"
+        echo ""
+
+        case "$profile" in
+            "amd"|"fallback"|"intel"|"nvidia-foss"|"nvidia-prop"|"nvidia-hybrid")
+                echo "export SCREENWIDTH=1920"
+                echo "export SCREENHEIGHT=1080"
+                echo "export REFRESHRATE=60"
+                echo "export RENDER_WIDTH=1920"
+                echo "export RENDER_HEIGHT=1080"
+                ;;
+            *)
+                echo "Error: Unrecognized profile '$profile'." >&2
+                exit 1
+                ;;
+        esac
+
+        echo ""
+        echo "export RT_PRIO_USB=95"
+        echo "export RT_PRIO_SOUND=90"
+        echo "export RT_PRIO_PIPEWIRE=85"
+        echo ""
+        echo "export ENABLE_HDR=0"
+        echo "export HDR_SDR=300"
+        echo "export HDR_TONEMAP=300"
+        echo "export HDR_MAX=800"
+        echo ""
+
+        case "$profile" in
+            "amd")
+                echo "export mesa_glthread=true"
+                echo "export RADV_PERFTEST=sam,rt"
+                echo "export RADV_SHADER_CACHE=1"
+                ;;
+            "fallback")
+                echo "export mesa_glthread=true"
+                ;;
+            "nvidia-foss")
+                echo "export MESA_LOADER_DRIVER_OVERRIDE=nouveau"
+                echo "export NVK_PERFTEST=sam,rt"
+                echo "export mesa_glthread=true"
+                ;;
+            "nvidia-prop"|"nvidia-hybrid")
+                if [[ "$profile" == "nvidia-hybrid" ]]; then
+                    echo "export __NV_PRIME_RENDER_OFFLOAD=1"
+                fi
+                echo "export __GL_MaxFramesAllowed=1"
+                echo "export __GL_GSYNC_ALLOWED=1"
+                echo "export __GL_SHADER_DISK_CACHE=1"
+                echo "export __GL_SHADER_DISK_CACHE_PATH=\"\$HOME/.cache/nvidia\""
+                echo "export __GL_VRR_ALLOWED=1"
+                echo "export __GL_YIELD=\"USLEEP\""
+                echo "export __GL_WRITE_COMBINED_MEMORY=1"
+                echo "export __GLX_VENDOR_LIBRARY_NAME=nvidia"
+                echo "export PROTON_ENABLE_NVAPI=1"
+                echo "export PROTON_HIDE_NVIDIA_GPU=0"
+                ;;
+            "intel")
+                echo "export ANV_ENABLE_FBC=1"
+                echo "export mesa_glthread=true"
+                ;;
+        esac
+
+        if [[ "$profile" == "nvidia-foss" ]]; then
+            echo "export PROTON_ENABLE_HDR=0"
+        else
+            echo "export PROTON_ENABLE_HDR=1"
+        fi
+        echo "export DXVK_HDR=1"
+        echo "export vblank_mode=0"
+        echo "export VKD3D_CONFIG=dxr"
+        echo "export WINENTSYNC=1"
+        echo "export PROTON_USE_NTSYNC=1"
+        echo "export PROTON_USE_WOW64=0"
+
+        if [[ "$profile" == "nvidia-prop" || "$profile" == "nvidia-hybrid" ]]; then
+            echo "export PROTON_NVIDIA_LIBS_NO_32BIT=0"
+        fi
+
+    } > "$STEAMOS_SESSION_CONFIG"
+
+    echo "Success: Applied profile [$profile] successfully!"
+}
+
+# --------------------------
+# APPLICATION SHORTCUT LOGIC
+# --------------------------
+
+install_shortcut() {
+    local app_dir="${REAL_HOME}/.local/share/applications"
+    mkdir -p "$app_dir"
+    local desktop_file="$app_dir/steamos-session-manager.desktop"
+
+    cat << EOF > "$desktop_file"
+[Desktop Entry]
+Name=SteamOS Session Manager
+Comment=Manage SteamOS Sessions and System Profiles
+Exec=${BASEDIR}/steamos-session-manager
+Icon=${BASEDIR}/assets/icons/steamos-session-icon.png
+Terminal=false
+Type=Application
+Categories=Settings;System;
+EOF
+
+    chmod +x "$desktop_file"
+    chown -R "$REAL_USER":"$REAL_USER" "$desktop_file" 2>/dev/null
+    echo "Success: Desktop shortcut installed at $desktop_file"
+}
+
+uninstall_shortcut() {
+    local desktop_file="${REAL_HOME}/.local/share/applications/steamos-session-manager.desktop"
+    if [[ -f "$desktop_file" ]]; then
+        rm -f "$desktop_file"
+        echo "Success: Desktop shortcut removed from $desktop_file"
+    else
+        echo "Notice: Desktop shortcut does not exist at $desktop_file"
+    fi
+}
+
+# --------------------------
+# CLI ARGUMENT ROUTING
+# --------------------------
+
+SCRIPT_PATH="$(readlink -f "$0")"
+RUN_GUI=true
+DISK_ACTION=""
+DISK_ASSUME_YES="false"
+CLI_MOUNTPOINT=""
+CLI_DEVICES=()
+CLI_UNITS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --action)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
-            CLI_ACTION="$2"
+        --gamepadui)
+            RUN_GUI=false
+            do_gamepadui
+            shift
+            ;;
+        --normal)
+            RUN_GUI=false
+            do_normal
+            shift
+            ;;
+        --launch-gamepadui-shell)
+            RUN_GUI=false
+            do_launch_gamepadui_shell
+            shift
+            ;;
+        --game-launcher)
+            RUN_GUI=false
+            do_game_launcher
+            shift
+            ;;
+        --profile)
+            RUN_GUI=false
+            apply_system_profile "$2"
             shift 2
             ;;
-        --action=*)
-            CLI_ACTION="${1#*=}"
-            [[ -n "$CLI_ACTION" ]] || { echo "Error: --action requires a non-empty value." >&2; exit 1; }
+        --install-shortcut)
+            RUN_GUI=false
+            install_shortcut
             shift
             ;;
-        --root-source-path)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
-            CLI_ROOT_SOURCE_PATH="$2"
+        --uninstall-shortcut)
+            RUN_GUI=false
+            uninstall_shortcut
+            shift
+            ;;
+        --mount)
+            RUN_GUI=false
+            DISK_ACTION="mount"
+            shift
+            ;;
+        --unmount)
+            RUN_GUI=false
+            DISK_ACTION="unmount"
+            shift
+            ;;
+        --list-disks)
+            RUN_GUI=false
+            DISK_ACTION="list"
+            shift
+            ;;
+        -d|--device)
+            CLI_DEVICES+=("${2:-}")
             shift 2
             ;;
-        --root-source-path=*)
-            CLI_ROOT_SOURCE_PATH="${1#*=}"
-            [[ -n "$CLI_ROOT_SOURCE_PATH" ]] || { echo "Error: --root-source-path requires a directory path." >&2; exit 1; }
-            shift
-            ;;
-        -b|--binary)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
-            CLI_BINARY="$2"
+        -m|--mountpoint)
+            CLI_MOUNTPOINT="${2:-}"
             shift 2
             ;;
-        --binary=*)
-            CLI_BINARY="${1#*=}"
-            [[ -n "$CLI_BINARY" ]] || { echo "Error: --binary requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
-        -r|--runtime)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
-            CLI_RUNTIME="$2"
+        -u|--unit)
+            CLI_UNITS+=("${2:-}")
             shift 2
             ;;
-        --runtime=*)
-            CLI_RUNTIME="${1#*=}"
-            [[ -n "$CLI_RUNTIME" ]] || { echo "Error: --runtime requires a non-empty path." >&2; exit 1; }
+        -y|--yes)
+            DISK_ASSUME_YES="true"
             shift
             ;;
-        --no-runtime)
-            CLI_NO_RUNTIME=1
-            shift
-            ;;
-        -p|--proton)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_PROTON_DIR="$2"
-            shift 2
-            ;;
-        --proton=*)
-            CLI_PROTON_DIR="${1#*=}"
-            [[ -n "$CLI_PROTON_DIR" ]] || { echo "Error: --proton requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
-        -d|--prefix)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_PREFIX_DIR="$2"
-            shift 2
-            ;;
-        --prefix=*)
-            CLI_PREFIX_DIR="${1#*=}"
-            [[ -n "$CLI_PREFIX_DIR" ]] || { echo "Error: --prefix requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
-        --create-pfx)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_CREATE_PFX="$2"
-            shift 2
-            ;;
-        --create-pfx=*)
-            CLI_CREATE_PFX="${1#*=}"
-            [[ -n "$CLI_CREATE_PFX" ]] || { echo "Error: --create-pfx requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
-        -h|--help)
-            show_help
+        --help|-h)
+            echo "Usage: $(basename "$0") [OPTIONS]"
+            echo ""
+            echo "Session & Profile Options:"
+            echo "  --gamepadui                Configure and switch to GamepadUI session"
+            echo "  --normal                   Configure and switch to Normal session"
+            echo "  --launch-gamepadui-shell   Launch GamepadUI Shell script"
+            echo "  --game-launcher            Launch SteamOS Game Launcher script"
+            echo "  --profile <profile>        Switch system GPU profile (amd, fallback, intel, nvidia-foss, nvidia-prop, nvidia-hybrid)"
+            echo "  --install-shortcut         Install application desktop shortcut"
+            echo "  --uninstall-shortcut       Uninstall application desktop shortcut"
+            echo ""
+            echo "Disk Management Options:"
+            echo "  --mount                    Mount internal partitions into ${BASE_MOUNT_DIR} via systemd units"
+            echo "  --unmount                  Disable --now, remove systemd unit, and unmount"
+            echo "  --list-disks               List eligible internal partitions and managed units under ${BASE_MOUNT_DIR}"
+            echo "  -d, --device <dev>         Partition to mount (repeatable)"
+            echo "  -m, --mountpoint <dir>     Target mount path or unit mountpoint"
+            echo "  -u, --unit <unit>          Systemd .mount unit to unmount/remove (repeatable)"
+            echo "  -y, --yes                  Skip confirmation prompt for disk actions"
+            echo "  --help, -h                 Show this help message"
             exit 0
             ;;
-        --)
-            shift
-            EXTRA_ARGS+=("$@")
-            break
-            ;;
         *)
-            EXTRA_ARGS+=("$1")
-            shift
+            echo "Unknown option: $1"
+            exit 1
             ;;
     esac
 done
 
-has_gui() {
-    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]
-}
+if [[ -z "$DISK_ACTION" && ( ${#CLI_DEVICES[@]} -gt 0 || -n "$CLI_MOUNTPOINT" ) ]]; then
+    RUN_GUI=false
+    DISK_ACTION="mount"
+elif [[ -z "$DISK_ACTION" && ${#CLI_UNITS[@]} -gt 0 ]]; then
+    RUN_GUI=false
+    DISK_ACTION="unmount"
+fi
 
-notify_message() {
-    local kind="$1"
-    local title="$2"
-    local msg="$3"
+if [[ -n "$DISK_ACTION" ]]; then
+    case "$DISK_ACTION" in
+        mount)   run_mount_operation "true" "$DISK_ASSUME_YES" "${CLI_DEVICES[@]}"; exit $? ;;
+        unmount) run_unmount_operation "true" "$DISK_ASSUME_YES" "${CLI_UNITS[@]}"; exit $? ;;
+        list)    print_disk_list; exit $? ;;
+    esac
+fi
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        kdialog --title "$title" --"${kind}" "$msg" 2>/dev/null || true
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        zenity --"${kind}" --title="$title" --text="$msg" 2>/dev/null || true
-    else
-        echo "$title: $msg" >&2
-    fi
-}
+if [ "$RUN_GUI" = false ]; then
+    exit 0
+fi
 
-load_settings() {
-    if [[ -f "$STEAMOS_SESSION_CONFIG" ]]; then
-        # shellcheck disable=SC1090
-        source "$STEAMOS_SESSION_CONFIG"
-    elif [[ -f "$LAUNCHPAD_SETTINGS_FILE" ]]; then
-        # shellcheck disable=SC1090
-        source "$LAUNCHPAD_SETTINGS_FILE"
-    else
-        echo "Error: Session settings file not found at '$STEAMOS_SESSION_CONFIG' (and fallback '$LAUNCHPAD_SETTINGS_FILE' not found)." >&2
-        exit 1
-    fi
-}
+# --------------------------
+# MAIN INTERACTIVE GUI LOOP
+# --------------------------
 
-# ==============================================================================
-# Initial Selection Dialog
-# ==============================================================================
-choose_main_action() {
-    if [[ -n "$CLI_ACTION" ]]; then
-        case "$CLI_ACTION" in
-            launch|Launch|launch_game|Launch\ Game) printf 'launch\n'; return 0 ;;
-            link|Link|create_links|Create\ Links) printf 'link\n'; return 0 ;;
-            *) echo "Error: Unknown --action '$CLI_ACTION'." >&2; return 1 ;;
-        esac
-    fi
+while true; do
+    CHOICE=$(gui_menu "SteamOS Session Manager" "Choose an option from the main menu:" \
+        "toggle_sessions"    "Toggle Sessions" \
+        "switch_profile"     "Switch System Profile" \
+        "disk_management"    "Disk Management" \
+        "create_shortcut"    "Create Application Shortcut" \
+        "launch_shell"       "Launch GamepadUI Shell" \
+        "game_launcher"      "Game Launcher" \
+        "exit"               "Exit")
 
-    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
-        printf 'link\n'
-        return 0
-    fi
-    if [[ -n "$CLI_PROTON_DIR" || -n "$CLI_PREFIX_DIR" || -n "$CLI_CREATE_PFX" || -n "$CLI_RUNTIME" || "$CLI_NO_RUNTIME" -eq 1 ]]; then
-        printf 'launch\n'
-        return 0
-    fi
+    case "$CHOICE" in
+        toggle_sessions)
+            SESSION_CHOICE=$(gui_menu "Toggle Sessions" "Select session configuration:" \
+                "gamepadui"  "Configure GamepadUI" \
+                "normal"     "Configure Normal Session" \
+                "back"       "Back to Main Menu")
 
-    local opt_launch="Launch Game"
-    local opt_link="Create Links"
-    local choice=""
-
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        choice=$(kdialog --title "SteamOS Launcher" --menu "Select an action:" \
-            "launch" "$opt_launch" \
-            "link" "$opt_link" 2>/dev/null) || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        choice=$(zenity --list --title="SteamOS Launcher" \
-            --text="Select an action:" \
-            --column="Action" --column="Description" \
-            "launch" "$opt_launch" \
-            "link" "$opt_link" \
-            --print-column=1 --hide-column=1 \
-            --width=420 --height=220 2>/dev/null) || return 1
-    else
-        echo "=== SteamOS Launcher ===" >&2
-        echo "  1) $opt_launch" >&2
-        echo "  2) $opt_link" >&2
-        local num=""
-        while true; do
-            printf "Enter selection [1-2]: " >&2
-            read -r num || return 1
-            case "$num" in
-                1) choice="launch"; break ;;
-                2) choice="link"; break ;;
-                *) echo "Invalid selection. Try again." >&2 ;;
+            case "$SESSION_CHOICE" in
+                gamepadui) launch_in_terminal "sudo '$SCRIPT_PATH' --gamepadui" "Configure GamepadUI Session" ;;
+                normal)    launch_in_terminal "sudo '$SCRIPT_PATH' --normal" "Configure Normal Session" ;;
+                back|"")   ;;
             esac
-        done
-    fi
+            ;;
 
-    [[ -n "$choice" ]] || return 1
-    printf '%s\n' "$choice"
-}
+        switch_profile)
+            PROFILE_CHOICE=$(gui_menu "Switch System Profile" "Select GPU profile configuration:" \
+                "amd"            "AMD (AMD GPU Optimizations)" \
+                "fallback"       "Generic (Fallback Optimizations)" \
+                "nvidia-foss"    "Nvidia Open Source (Nouveau)" \
+                "nvidia-hybrid"  "Nvidia Hybrid Graphics" \
+                "nvidia-prop"    "Nvidia Official Drivers" \
+                "intel"          "Intel (Intel GPU Optimizations)" \
+                "back"           "Back to Main Menu")
 
-# ==============================================================================
-# Create Links Workflow (from steamos-linkallgames-loader.sh)
-# ==============================================================================
-select_source_dir() {
-    local chosen=""
+            case "$PROFILE_CHOICE" in
+                amd|fallback|nvidia-foss|nvidia-hybrid|nvidia-prop|intel)
+                    apply_system_profile "$PROFILE_CHOICE"
+                    ;;
+                back|"")
+                    ;;
+            esac
+            ;;
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        if chosen=$(kdialog --getexistingdirectory "/" "Select Source Root Folder" 2>/dev/null); then
-            if [[ -n "$chosen" ]]; then
-                printf '%s\n' "$chosen"
-                return 0
-            fi
-        fi
-        echo "Error: No folder selected in kdialog." >&2
-        return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        if chosen=$(zenity --file-selection --directory --filename="/" --title="Select Source Root Folder" 2>/dev/null); then
-            if [[ -n "$chosen" ]]; then
-                printf '%s\n' "$chosen"
-                return 0
-            fi
-        fi
-        echo "Error: No folder selected in zenity." >&2
-        return 1
-    elif [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
-        printf '%s\n' "$CLI_ROOT_SOURCE_PATH"
-        return 0
-    else
-        echo "Error: Neither kdialog nor zenity is available, and --root-source-path was not provided." >&2
-        return 1
-    fi
-}
+        disk_management)
+            do_disk_management_menu
+            ;;
 
-run_create_links() {
-    local selected_src
-    selected_src=$(select_source_dir) || exit 1
+        create_shortcut)
+            SHORTCUT_CHOICE=$(gui_menu "Create Application Shortcut" "Manage application shortcut:" \
+                "install"    "Install Shortcut" \
+                "uninstall"  "Uninstall Shortcut" \
+                "back"       "Back to Main Menu")
 
-    if [[ ! -d "$selected_src" ]]; then
-        echo "Error: Selected source path '$selected_src' is not a valid directory." >&2
-        exit 1
-    fi
+            case "$SHORTCUT_CHOICE" in
+                install)   install_shortcut ;;
+                uninstall) uninstall_shortcut ;;
+                back|"")   ;;
+            esac
+            ;;
 
-    local src_dir
-    src_dir=$(realpath "$selected_src")
+        launch_shell)
+            launch_in_terminal "'$SCRIPT_PATH' --launch-gamepadui-shell" "Launch GamepadUI Shell"
+            ;;
 
-    cd "$src_dir" || {
-        echo "Error: Failed to cd into source root directory '$src_dir'." >&2
-        exit 1
-    }
+        game_launcher)
+            launch_in_terminal "'$SCRIPT_PATH' --game-launcher" "Game Launcher"
+            ;;
 
-    mkdir -p "$DEST_PORTS_DIR"
-    local dest_real
-    dest_real=$(realpath "$DEST_PORTS_DIR")
-
-    case "$dest_real/" in
-        "$src_dir/"*)
-            echo "Error: Destination '$dest_real' is inside source '$src_dir'. Aborting to avoid infinite nesting." >&2
-            exit 1
+        exit|"")
+            break
             ;;
     esac
+done
 
-    echo "Checking for broken links in '$dest_real'..."
-    local -a BROKEN_LINKS=()
-    while IFS= read -r -d '' broken_link; do
-        BROKEN_LINKS+=("$broken_link")
-    done < <(find "$dest_real" -xtype l -print0 2>/dev/null)
-
-    if [[ ${#BROKEN_LINKS[@]} -gt 0 ]]; then
-        for broken_link in "${BROKEN_LINKS[@]}"; do
-            rm -f "$broken_link"
-            echo "Removed broken link: $broken_link"
-        done
-    else
-        echo "No broken links found in '$dest_real'."
-    fi
-    echo ""
-
-    mapfile -d '' -t FOUND_SCRIPTS < <(
-        find "$src_dir" -mindepth 2 -type f \( -name "GameLinkerLinux.sh" -o -name "GameLinkerProton.sh" \) -print0 | sort -z
-    )
-
-    local TOTAL=0
-    local SUCCEEDED=0
-    local FAILED=0
-
-    if [[ ${#FOUND_SCRIPTS[@]} -eq 0 ]]; then
-        echo "No GameLinkerLinux.sh or GameLinkerProton.sh scripts found under '$src_dir'."
-        echo ""
-    else
-        for script_path in "${FOUND_SCRIPTS[@]}"; do
-            local game_dir script_name rc
-            game_dir="$(dirname "$script_path")"
-            script_name="$(basename "$script_path")"
-            TOTAL=$((TOTAL + 1))
-
-            echo "=== [$TOTAL] Running '$script_name' in '$game_dir' ==="
-
-            if (
-                cd "$game_dir" || exit 1
-                if [[ -x "./$script_name" ]]; then
-                    "./$script_name"
-                else
-                    bash "./$script_name"
-                fi
-            ); then
-                SUCCEEDED=$((SUCCEEDED + 1))
-                echo "Completed: '$script_name'"
-            else
-                rc=$?
-                FAILED=$((FAILED + 1))
-                echo "Error: '$script_name' in '$game_dir' exited with status $rc." >&2
-            fi
-            echo ""
-        done
-
-        echo "Summary: Total=$TOTAL | Succeeded=$SUCCEEDED | Failed=$FAILED"
-        echo ""
-    fi
-
-    shopt -s nullglob
-    local entry folder_path folder_name link_path target_real
-    for entry in "$src_dir"/*/; do
-        folder_path="${entry%/}"
-        folder_name=$(basename "$folder_path")
-        link_path="$dest_real/$folder_name"
-
-        if [[ -L "$folder_path" ]]; then
-            echo "Skipping symlinked source folder: $folder_path"
-            continue
-        fi
-
-        target_real=$(realpath "$folder_path")
-        if [[ "$target_real" = "$dest_real" ]]; then
-            echo "Skipping destination directory itself: $target_real"
-            continue
-        fi
-
-        if [[ -L "$link_path" ]]; then
-            rm "$link_path"
-        elif [[ -e "$link_path" ]]; then
-            echo "Skipping '$link_path': a non-symlink file or directory already exists there." >&2
-            continue
-        fi
-
-        ln -s "$target_real" "$link_path"
-        echo "Linked: $link_path -> $target_real"
-    done
-    shopt -u nullglob
-
-    if [[ "$FAILED" -gt 0 ]]; then
-        exit 1
-    fi
-}
-
-# ==============================================================================
-# Binary Selection & Extension Routing
-# ==============================================================================
-choose_target_binary() {
-    local start_dir="${1:-$START_DIR}"
-    local bin_path=""
-
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        bin_path=$(kdialog --title "Select Game Binary" --getopenfilename "$start_dir" "*" 2>/dev/null) || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        bin_path=$(zenity --file-selection --title="Select Game Binary" --filename="$start_dir/" 2>/dev/null) || return 1
-    else
-        echo "=== Select Game Binary ===" >&2
-        while true; do
-            printf "Enter path to binary [%s]: " "$start_dir" >&2
-            read -r bin_path || return 1
-            bin_path="${bin_path%\"}"
-            bin_path="${bin_path#\"}"
-            bin_path="${bin_path%\'}"
-            bin_path="${bin_path#\'}"
-            bin_path="${bin_path/#\~/$HOME}"
-            [[ -f "$bin_path" ]] && break
-            echo "File not found: $bin_path" >&2
-        done
-    fi
-
-    [[ -n "$bin_path" ]] || return 1
-    printf '%s\n' "$bin_path"
-}
-
-is_windows_script_or_exe() {
-    local file_path="$1"
-    case "$file_path" in
-        *.exe|*.EXE|*.bat|*.BAT|*.cmd|*.CMD)
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
-# ==============================================================================
-# Runtime & Proton Discovery (compatibilitytools.d + steamapps/common)
-# ==============================================================================
-resolve_steam_runtime_entrypoint() {
-    local rt_dir="$1"
-    local candidates=(
-        "$rt_dir/run-in-soldier"
-        "$rt_dir/run-in-sniper"
-        "$rt_dir/run-in-scout-on-soldier"
-        "$rt_dir/run"
-    )
-    local c
-    for c in "${candidates[@]}"; do
-        if [[ -x "$c" ]]; then
-            printf '%s\n' "$c"
-            return 0
-        fi
-    done
-
-    local f
-    for f in "$rt_dir"/run*; do
-        if [[ -f "$f" && -x "$f" ]]; then
-            printf '%s\n' "$f"
-            return 0
-        fi
-    done
-
-    return 1
-}
-
-collect_linux_runtime_candidates() {
-    local search_dirs=("$COMPAT_TOOLS_DIR" "$STEAMAPPS_COMMON_DIR")
-    local base_dir d folder_name lower_name
-
-    for base_dir in "${search_dirs[@]}"; do
-        [[ -d "$base_dir" ]] || continue
-        while IFS= read -r d; do
-            folder_name="$(basename "$d")"
-            lower_name="${folder_name,,}"
-            if [[ "$lower_name" == *steamruntime* || "$lower_name" == *steamlinuxruntime* ]]; then
-                printf '%s (%s)|%s|%s\n' "$folder_name" "$(basename "$base_dir")" "$folder_name" "$d"
-            fi
-        done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d | sort -V)
-    done
-
-    printf 'None / Direct Linux (No Runtime)|%s|\n' "$NO_RUNTIME_SENTINEL"
-}
-
-choose_linux_runtime_entry() {
-    local -a entries=()
-    mapfile -t entries < <(collect_linux_runtime_candidates)
-    [[ ${#entries[@]} -gt 0 ]] || { echo "Error: No Steam Linux Runtime directories found." >&2; return 1; }
-
-    local -a labels=()
-    local entry label
-    for entry in "${entries[@]}"; do
-        label="${entry%%|*}"
-        labels+=("$label")
-    done
-
-    local chosen_idx=""
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        local -a kd_args=()
-        local i
-        for i in "${!labels[@]}"; do
-            kd_args+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(kdialog --title "Select Steam Linux Runtime" \
-            --menu "Select a Steam Runtime compatibility layer:" \
-            "${kd_args[@]}" 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        local -a z_rows=()
-        local i
-        for i in "${!labels[@]}"; do
-            z_rows+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(zenity --list --title="Select Steam Linux Runtime" \
-            --text="Select a Steam Runtime compatibility layer:" \
-            --column="ID" --column="Runtime" \
-            "${z_rows[@]}" --print-column=1 --hide-column=1 \
-            --width=560 --height=320 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    else
-        echo "=== Select Steam Linux Runtime ===" >&2
-        local i
-        for i in "${!labels[@]}"; do
-            printf "  %d) %s\n" "$((i + 1))" "${labels[$i]}" >&2
-        done
-        local num=""
-        while true; do
-            printf "Enter selection [1-%d]: " "${#labels[@]}" >&2
-            read -r num || return 1
-            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#labels[@]} )); then
-                chosen_idx=$((num - 1))
-                break
-            fi
-            echo "Invalid selection. Try again." >&2
-        done
-    fi
-
-    printf '%s\n' "${entries[$chosen_idx]}"
-}
-
-collect_proton_candidates() {
-    local search_dirs=("$COMPAT_TOOLS_DIR" "$STEAMAPPS_COMMON_DIR")
-    local base_dir d folder_name lower_name
-
-    for base_dir in "${search_dirs[@]}"; do
-        [[ -d "$base_dir" ]] || continue
-        while IFS= read -r d; do
-            folder_name="$(basename "$d")"
-            lower_name="${folder_name,,}"
-            if [[ "$lower_name" == *proton* ]]; then
-                printf '%s (%s)|%s|%s\n' "$folder_name" "$(basename "$base_dir")" "$folder_name" "$d"
-            fi
-        done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d | sort -V)
-    done
-}
-
-choose_proton_entry() {
-    local -a entries=()
-    mapfile -t entries < <(collect_proton_candidates)
-    [[ ${#entries[@]} -gt 0 ]] || {
-        notify_message "error" "No Proton Found" "No directories with 'Proton' in their name were found in:\n$COMPAT_TOOLS_DIR\n$STEAMAPPS_COMMON_DIR"
-        return 1
-    }
-
-    local -a labels=()
-    local entry label
-    for entry in "${entries[@]}"; do
-        label="${entry%%|*}"
-        labels+=("$label")
-    done
-
-    local chosen_idx=""
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        local -a kd_args=()
-        local i
-        for i in "${!labels[@]}"; do
-            kd_args+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(kdialog --title "Select Proton" \
-            --menu "Select a Proton compatibility tool:" \
-            "${kd_args[@]}" 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        local -a z_rows=()
-        local i
-        for i in "${!labels[@]}"; do
-            z_rows+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(zenity --list --title="Select Proton" \
-            --text="Select a Proton compatibility tool:" \
-            --column="ID" --column="Proton" \
-            "${z_rows[@]}" --print-column=1 --hide-column=1 \
-            --width=560 --height=320 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    else
-        echo "=== Select Proton ===" >&2
-        local i
-        for i in "${!labels[@]}"; do
-            printf "  %d) %s\n" "$((i + 1))" "${labels[$i]}" >&2
-        done
-        local num=""
-        while true; do
-            printf "Enter selection [1-%d]: " "${#labels[@]}" >&2
-            read -r num || return 1
-            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#labels[@]} )); then
-                chosen_idx=$((num - 1))
-                break
-            fi
-            echo "Invalid selection. Try again." >&2
-        done
-    fi
-
-    printf '%s\n' "${entries[$chosen_idx]}"
-}
-
-# ==============================================================================
-# Linux Runtime Execution (from steamos-linux-launcher.sh)
-# ==============================================================================
-is_linux_binary() {
-    local file_path="$1"
-    [[ -f "$file_path" && -s "$file_path" ]] || return 1
-
-    local magic first_two
-    magic=$(LC_ALL=C dd if="$file_path" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
-    [[ "$magic" == "7f454c46" ]] && return 0
-
-    first_two=$(LC_ALL=C dd if="$file_path" bs=1 count=2 2>/dev/null)
-    [[ "$first_two" == "#!" ]] && return 0
-
-    return 1
-}
-
-verify_linux_execution_capability() {
-    local exec_path="$1"
-    local runtime_path="$2"
-    local runtime_disabled="$3"
-
-    if ! is_linux_binary "$exec_path"; then
-        notify_message "error" "Invalid Linux Binary" "'$exec_path' is not a valid Linux ELF binary or script."
-        return 1
-    fi
-
-    if [[ ! -x "$exec_path" ]]; then
-        chmod +x "$exec_path" 2>/dev/null || {
-            notify_message "error" "Permission Error" "Cannot set executable permission on '$exec_path'."
-            return 1
-        }
-    fi
-
-    if [[ "$runtime_disabled" != "true" && -n "$runtime_path" && ! -x "$runtime_path" ]]; then
-        notify_message "error" "Runtime Unavailable" "Selected runtime is missing or not executable:\n$runtime_path"
-        return 1
-    fi
-
-    return 0
-}
-
-write_linux_launcher() {
-    local launcher_out="$1"
-    local exec_path="$2"
-    local runtime_path="$3"
-    local runtime_disabled="$4"
-
-    if [[ "$runtime_disabled" == "true" || -z "$runtime_path" ]]; then
-        cat <<EOF > "$launcher_out"
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec $(printf '%q' "$SCRIPT_PATH") \\
-  --action launch \\
-  --binary $(printf '%q' "$exec_path") \\
-  --no-runtime \\
-  "\$@"
-EOF
-    else
-        cat <<EOF > "$launcher_out"
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec $(printf '%q' "$SCRIPT_PATH") \\
-  --action launch \\
-  --binary $(printf '%q' "$exec_path") \\
-  --runtime $(printf '%q' "$runtime_path") \\
-  "\$@"
-EOF
-    fi
-
-    chmod +x "$launcher_out"
-}
-
-run_linux_flow() {
-    local exec_path="$1"
-    local exec_dir
-    exec_dir="$(dirname "$exec_path")"
-
-    local SELECTED_RUNTIME=""
-    local STEAM_RUNTIME_DISABLED="false"
-
-    if (( CLI_NO_RUNTIME == 1 )); then
-        STEAM_RUNTIME_DISABLED="true"
-        SELECTED_RUNTIME=""
-    elif [[ -n "$CLI_RUNTIME" ]]; then
-        [[ -x "$CLI_RUNTIME" ]] || { echo "Runtime not executable: '$CLI_RUNTIME'" >&2; exit 1; }
-        SELECTED_RUNTIME="$(realpath "$CLI_RUNTIME")"
-        STEAM_RUNTIME_DISABLED="false"
-    else
-        local selected_entry chosen_folder_name chosen_full_path
-        selected_entry=$(choose_linux_runtime_entry) || exit 0
-        chosen_folder_name=$(printf '%s\n' "$selected_entry" | cut -d'|' -f2)
-        chosen_full_path=$(printf '%s\n' "$selected_entry" | cut -d'|' -f3)
-
-        if [[ "$chosen_folder_name" == "$NO_RUNTIME_SENTINEL" ]]; then
-            STEAM_RUNTIME_DISABLED="true"
-            SELECTED_RUNTIME=""
-        else
-            SELECTED_RUNTIME=$(resolve_steam_runtime_entrypoint "$chosen_full_path") || {
-                notify_message "error" "Runtime Entrypoint Missing" "Could not find an executable runtime script inside:\n$chosen_full_path"
-                exit 1
-            }
-            STEAM_RUNTIME_DISABLED="false"
-        fi
-    fi
-
-    verify_linux_execution_capability "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED" || exit 1
-
-    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
-        export DXVK_HDR="${DXVK_HDR:-1}"
-        export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
-        export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
-    fi
-
-    local launcher_out="$exec_dir/Linux_App_Launcher.sh"
-    write_linux_launcher "$launcher_out" "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED"
-
-    local target_cmd=()
-    if [[ "$STEAM_RUNTIME_DISABLED" == "true" || -z "$SELECTED_RUNTIME" ]]; then
-        target_cmd=("$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
-    else
-        target_cmd=("$SELECTED_RUNTIME" "$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
-    fi
-
-    cd -- "$exec_dir"
-    exec "${target_cmd[@]}"
-}
-
-# ==============================================================================
-# Proton Prefix & Execution Flow (from steamos-proton-launcher.sh)
-# ==============================================================================
-list_dirs() {
-    [[ -d "$1" ]] && find "$1" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V
-}
-
-pick_prefix_menu() {
-    local base_dir="$1"
-    shift
-    local -a existing=("$@")
-    local create_label="Create New Prefix..."
-
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        local -a args=()
-        local item
-        for item in "${existing[@]}"; do
-            args+=("$item" "$item")
-        done
-        args+=("$CREATE_PFX_SENTINEL" "$create_label")
-        local sel
-        sel=$(kdialog --title "Select Prefix" --menu "Select Prefix:" "${args[@]}")
-        [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
-        printf '%s\n' "$sel"
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        local -a rows=("${existing[@]}")
-        rows+=("$create_label")
-        local sel
-        sel=$(zenity --list --title="Select Prefix" --text="Select Prefix:" --column="Name" "${rows[@]}")
-        [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
-        if [[ "$sel" == "$create_label" ]]; then
-            printf '%s\n' "$CREATE_PFX_SENTINEL"
-        else
-            printf '%s\n' "$sel"
-        fi
-    else
-        local -a opts=("${existing[@]}")
-        opts+=("$create_label")
-        local opt
-        select opt in "${opts[@]}"; do
-            if [[ -n "${opt:-}" ]]; then
-                if [[ "$opt" == "$create_label" ]]; then
-                    printf '%s\n' "$CREATE_PFX_SENTINEL"
-                else
-                    printf '%s\n' "$opt"
-                fi
-                break
-            fi
-        done
-    fi
-}
-
-prompt_new_prefix_name() {
-    local base_dir="$1"
-    local new_name=""
-
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        new_name=$(kdialog --title "Create New Prefix" --inputbox "Enter new prefix name under:\n$base_dir" "")
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        new_name=$(zenity --entry --title="Create New Prefix" --text="Enter new prefix name under:\n$base_dir")
-    else
-        read -rp "New prefix name under '$base_dir': " new_name
-    fi
-
-    new_name="${new_name#"${new_name%%[![:space:]]*}"}"
-    new_name="${new_name%"${new_name##*[![:space:]]}"}"
-    [[ -n "$new_name" ]] || { echo "Prefix creation cancelled or empty name." >&2; exit 1; }
-    [[ "$new_name" != *"/"* ]] || { echo "Prefix name cannot contain '/': '$new_name'" >&2; exit 1; }
-
-    printf '%s\n' "$new_name"
-}
-
-write_windows_launcher() {
-    local launcher_path="$1"
-    local target_path="$2"
-    local proton_dir="$3"
-    local prefix_dir="$4"
-
-    cat <<EOF > "$launcher_path"
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec "$SCRIPT_PATH" \\
-  --action launch \\
-  --binary "$target_path" \\
-  --proton "$proton_dir" \\
-  --prefix "$prefix_dir" \\
-  "\$@"
-EOF
-    chmod +x "$launcher_path"
-}
-
-run_proton_flow() {
-    local target_path="$1"
-
-    local TARGET
-    TARGET=$(realpath "$target_path")
-    local TARGET_DIR TARGET_BASE WINDOWS_LAUNCHER
-    TARGET_DIR=$(dirname "$TARGET")
-    TARGET_BASE=$(basename "$TARGET")
-    WINDOWS_LAUNCHER="$TARGET_DIR/Proton_Windows_Launcher.sh"
-
-    local PROTON_DIR=""
-    if [[ -n "$CLI_PROTON_DIR" ]]; then
-        [[ -d "$CLI_PROTON_DIR" ]] || { echo "Invalid Proton directory: '$CLI_PROTON_DIR'" >&2; exit 1; }
-        PROTON_DIR=$(realpath "$CLI_PROTON_DIR")
-    else
-        local selected_entry chosen_folder_name
-        selected_entry=$(choose_proton_entry) || exit 0
-        chosen_folder_name=$(printf '%s\n' "$selected_entry" | cut -d'|' -f2)
-        if [[ "${chosen_folder_name,,}" != *proton* ]]; then
-            notify_message "error" "Invalid Proton Selection" "Selected folder '$chosen_folder_name' does not have 'Proton' in its name."
-            exit 1
-        fi
-        PROTON_DIR=$(printf '%s\n' "$selected_entry" | cut -d'|' -f3)
-        PROTON_DIR=$(realpath "$PROTON_DIR")
-    fi
-
-    local PROTON_RUNNER="$PROTON_DIR/proton"
-    [[ -x "$PROTON_RUNNER" ]] || { echo "Missing proton runner: $PROTON_RUNNER" >&2; exit 1; }
-
-    mkdir -p "$PREFIXES_BASE_DIR"
-    local PREFIX_DIR=""
-    if [[ -n "$CLI_CREATE_PFX" ]]; then
-        mkdir -p "$CLI_CREATE_PFX"
-        PREFIX_DIR=$(realpath "$CLI_CREATE_PFX")
-    elif [[ -n "$CLI_PREFIX_DIR" ]]; then
-        mkdir -p "$CLI_PREFIX_DIR"
-        PREFIX_DIR=$(realpath "$CLI_PREFIX_DIR")
-    else
-        mapfile -t PREFIXES < <(list_dirs "$PREFIXES_BASE_DIR")
-        local PREFIX_CHOICE
-        PREFIX_CHOICE=$(pick_prefix_menu "$PREFIXES_BASE_DIR" "${PREFIXES[@]+"${PREFIXES[@]}"}")
-        if [[ "$PREFIX_CHOICE" == "$CREATE_PFX_SENTINEL" ]]; then
-            local NEW_PFX_NAME
-            NEW_PFX_NAME=$(prompt_new_prefix_name "$PREFIXES_BASE_DIR")
-            mkdir -p "$PREFIXES_BASE_DIR/$NEW_PFX_NAME"
-            PREFIX_DIR=$(realpath "$PREFIXES_BASE_DIR/$NEW_PFX_NAME")
-        else
-            PREFIX_DIR=$(realpath "$PREFIXES_BASE_DIR/$PREFIX_CHOICE")
-        fi
-    fi
-
-    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
-        export DXVK_HDR="${DXVK_HDR:-1}"
-        export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
-        export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
-    fi
-
-    export STEAM_COMPAT_DATA_PATH="$PREFIX_DIR"
-    export STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT_DIR"
-
-    local WINESERVER_BIN="$PROTON_DIR/files/bin/wineserver"
-    local COMPAT_PREFIX_DIR="$STEAM_COMPAT_DATA_PATH/pfx"
-    local LAUNCH_PID=""
-    local CLEANED_UP=0
-
-    cleanup() {
-        if [[ "$CLEANED_UP" -eq 1 ]]; then
-            return 0
-        fi
-        CLEANED_UP=1
-
-        if [[ -n "${TARGET_BASE:-}" ]]; then
-            pkill -KILL -u "$(id -u)" -f -i "$TARGET_BASE" >/dev/null 2>&1 || true
-        fi
-
-        if [[ -x "$WINESERVER_BIN" ]]; then
-            WINEPREFIX="$COMPAT_PREFIX_DIR" "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
-        fi
-
-        pkill -KILL -u "$(id -u)" -x "winedevice.exe" >/dev/null 2>&1 || true
-        pkill -KILL -u "$(id -u)" -x "winedevice" >/dev/null 2>&1 || true
-        pkill -KILL -u "$(id -u)" -f "$COMPAT_PREFIX_DIR" >/dev/null 2>&1 || true
-
-        if [[ -n "$LAUNCH_PID" ]]; then
-            kill -KILL -- "-$LAUNCH_PID" >/dev/null 2>&1 || true
-            kill -KILL "$LAUNCH_PID" >/dev/null 2>&1 || true
-            wait "$LAUNCH_PID" 2>/dev/null || true
-        fi
-    }
-    trap cleanup EXIT INT TERM
-
-    write_windows_launcher "$WINDOWS_LAUNCHER" "$TARGET" "$PROTON_DIR" "$PREFIX_DIR"
-
-    cd "$TARGET_DIR"
-
-    local proton_cmd=()
-    case "$TARGET" in
-        *.bat|*.BAT|*.cmd|*.CMD) proton_cmd=("$PROTON_RUNNER" run cmd.exe /c "$TARGET" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}") ;;
-        *.exe|*.EXE) proton_cmd=("$PROTON_RUNNER" run "$TARGET" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}") ;;
-    esac
-
-    local EXIT_CODE=0
-    set +e
-    setsid "${proton_cmd[@]}" &
-    LAUNCH_PID=$!
-    wait "$LAUNCH_PID"
-    EXIT_CODE=$?
-    set -e
-
-    exit "$EXIT_CODE"
-}
-
-run_launch_game() {
-    load_settings
-
-    local raw_bin=""
-    if [[ -n "$CLI_BINARY" ]]; then
-        raw_bin="$CLI_BINARY"
-    else
-        raw_bin=$(choose_target_binary "$START_DIR") || exit 0
-    fi
-
-    [[ -f "$raw_bin" ]] || { echo "Invalid or cancelled binary: '${raw_bin:-}'" >&2; exit 1; }
-    local exec_path
-    exec_path="$(realpath "$raw_bin")"
-
-    if is_windows_script_or_exe "$exec_path"; then
-        run_proton_flow "$exec_path"
-    else
-        run_linux_flow "$exec_path"
-    fi
-}
-
-main() {
-    local action
-    action=$(choose_main_action) || exit 0
-
-    case "$action" in
-        link)
-            run_create_links
-            ;;
-        launch)
-            run_launch_game
-            ;;
-        *)
-            echo "Error: Unsupported action '$action'." >&2
-            exit 1
-            ;;
-    esac
-}
-
-main "$@"
+exit 0
