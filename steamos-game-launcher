@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
-
 # Shared & default paths
 STEAM_ROOT_DIR="${STEAM_ROOT_DIR:-$HOME/.local/share/Steam}"
 COMPAT_TOOLS_DIR="${COMPAT_TOOLS_DIR:-$STEAM_ROOT_DIR/compatibilitytools.d}"
@@ -25,7 +23,25 @@ CLI_NO_RUNTIME=0
 CLI_PROTON_DIR=""
 CLI_PREFIX_DIR=""
 CLI_CREATE_PFX=""
+CLI_GAMESCOPE=""
 EXTRA_ARGS=()
+
+normalize_gamescope_mode() {
+    local raw="${1:-}"
+    case "${raw,,}" in
+        enabled|enable|on|true|1|yes)
+            printf 'enabled\n'
+            return 0
+            ;;
+        disabled|disable|off|false|0|no|none)
+            printf 'disabled\n'
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
 
 show_help() {
     cat <<EOF
@@ -34,19 +50,21 @@ Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
 Unified SteamOS launcher and link manager.
 
 General Options:
-  --action <launch|link>    Skip initial dialog and run 'launch' or 'link'
-  -h, --help                Show this help message and exit
+  --action <launch|link>        Skip initial dialog and run 'launch' or 'link'
+  -h, --help                    Show this help message and exit
 
 Create Links Options:
-  --root-source-path <dir>  Source root directory for link creation
+  --root-source-path <dir>      Source root directory for link creation
 
 Launch Game Options:
-  -b, --binary <path>       Full path to target binary/script or .exe/.bat/.cmd
-  -r, --runtime <path>      Full path to Steam Linux Runtime entrypoint script
-      --no-runtime          Run Linux binary directly without a Steam Runtime
-  -p, --proton <dir>        Full path to Proton version root directory
-  -d, --prefix <dir>        Full path to existing Proton prefix root directory
-      --create-pfx <dir>    Full path for a new Proton prefix root directory
+  -b, --binary <path>           Full path to target binary/script or .exe/.bat/.cmd
+  -r, --runtime <path>          Full path to Steam Linux Runtime entrypoint script
+      --no-runtime              Run Linux binary directly without a Steam Runtime
+  -p, --proton <dir>            Full path to Proton version root directory
+  -d, --prefix <dir>            Full path to existing Proton prefix root directory
+      --create-pfx <dir>        Full path for a new Proton prefix root directory
+      --gamescope <mode>        Gamescope mode: enabled or disabled
+      --no-gamescope            Shortcut for --gamescope disabled
 EOF
 }
 
@@ -126,6 +144,26 @@ while [[ $# -gt 0 ]]; do
             [[ -n "$CLI_CREATE_PFX" ]] || { echo "Error: --create-pfx requires a non-empty path." >&2; exit 1; }
             shift
             ;;
+        --gamescope)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires 'enabled' or 'disabled'." >&2; exit 1; }
+            CLI_GAMESCOPE=$(normalize_gamescope_mode "$2") || {
+                echo "Error: Invalid --gamescope value '$2' (expected enabled or disabled)." >&2
+                exit 1
+            }
+            shift 2
+            ;;
+        --gamescope=*)
+            raw_gs="${1#*=}"
+            CLI_GAMESCOPE=$(normalize_gamescope_mode "$raw_gs") || {
+                echo "Error: Invalid --gamescope value '$raw_gs' (expected enabled or disabled)." >&2
+                exit 1
+            }
+            shift
+            ;;
+        --no-gamescope)
+            CLI_GAMESCOPE="disabled"
+            shift
+            ;;
         -h|--help)
             show_help
             exit 0
@@ -185,9 +223,54 @@ is_gamescope_session_running() {
     return 1
 }
 
+choose_gamescope_mode() {
+    if [[ -n "$CLI_GAMESCOPE" ]]; then
+        printf '%s\n' "$CLI_GAMESCOPE"
+        return 0
+    fi
+
+    local choice=""
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        choice=$(kdialog --title "Gamescope" --menu "Select Gamescope mode:" \
+            "enabled" "Enabled" \
+            "disabled" "Disabled" 2>/dev/null) || return 1
+    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        choice=$(zenity --list --title="Gamescope" \
+            --text="Select Gamescope mode:" \
+            --column="Mode" --column="Label" \
+            "enabled" "Enabled" \
+            "disabled" "Disabled" \
+            --print-column=1 --hide-column=1 \
+            --width=380 --height=220 2>/dev/null) || return 1
+    else
+        echo "=== Gamescope ===" >&2
+        echo "  1) Enabled" >&2
+        echo "  2) Disabled" >&2
+        local num=""
+        while true; do
+            printf "Enter selection [1-2]: " >&2
+            read -r num || return 1
+            case "$num" in
+                1) choice="enabled"; break ;;
+                2) choice="disabled"; break ;;
+                *) echo "Invalid selection. Try again." >&2 ;;
+            esac
+        done
+    fi
+
+    [[ -n "$choice" ]] || return 1
+    printf '%s\n' "$choice"
+}
+
 build_gamescope_cmd() {
     local -n out_cmd="$1"
-    shift
+    local mode="${2:-enabled}"
+    shift 2
+
+    if [[ "$mode" != "enabled" ]]; then
+        out_cmd=("$@")
+        return 0
+    fi
 
     if is_gamescope_session_running; then
         out_cmd=("$@")
@@ -241,7 +324,7 @@ choose_main_action() {
         printf 'link\n'
         return 0
     fi
-    if [[ -n "$CLI_PROTON_DIR" || -n "$CLI_PREFIX_DIR" || -n "$CLI_CREATE_PFX" || -n "$CLI_RUNTIME" || "$CLI_NO_RUNTIME" -eq 1 ]]; then
+    if [[ -n "$CLI_PROTON_DIR" || -n "$CLI_PREFIX_DIR" || -n "$CLI_CREATE_PFX" || -n "$CLI_RUNTIME" || "$CLI_NO_RUNTIME" -eq 1 || -n "$CLI_GAMESCOPE" ]]; then
         printf 'launch\n'
         return 0
     fi
@@ -699,39 +782,6 @@ verify_linux_execution_capability() {
     return 0
 }
 
-write_linux_launcher() {
-    local launcher_out="$1"
-    local exec_path="$2"
-    local runtime_path="$3"
-    local runtime_disabled="$4"
-
-    if [[ "$runtime_disabled" == "true" || -z "$runtime_path" ]]; then
-        cat <<EOF > "$launcher_out"
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec $(printf '%q' "$SCRIPT_PATH") \\
-  --action launch \\
-  --binary $(printf '%q' "$exec_path") \\
-  --no-runtime \\
-  "\$@"
-EOF
-    else
-        cat <<EOF > "$launcher_out"
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec $(printf '%q' "$SCRIPT_PATH") \\
-  --action launch \\
-  --binary $(printf '%q' "$exec_path") \\
-  --runtime $(printf '%q' "$runtime_path") \\
-  "\$@"
-EOF
-    fi
-
-    chmod +x "$launcher_out"
-}
-
 run_linux_flow() {
     local exec_path="$1"
     local exec_dir
@@ -765,6 +815,9 @@ run_linux_flow() {
         fi
     fi
 
+    local GAMESCOPE_MODE
+    GAMESCOPE_MODE=$(choose_gamescope_mode) || exit 0
+
     verify_linux_execution_capability "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED" || exit 1
 
     if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
@@ -772,9 +825,6 @@ run_linux_flow() {
         export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
         export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
     fi
-
-    local launcher_out="$exec_dir/Linux_App_Launcher.sh"
-    write_linux_launcher "$launcher_out" "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED"
 
     local target_cmd=()
     if [[ "$STEAM_RUNTIME_DISABLED" == "true" || -z "$SELECTED_RUNTIME" ]]; then
@@ -784,7 +834,7 @@ run_linux_flow() {
     fi
 
     local final_cmd=()
-    build_gamescope_cmd final_cmd "${target_cmd[@]}"
+    build_gamescope_cmd final_cmd "$GAMESCOPE_MODE" "${target_cmd[@]}"
 
     cd -- "$exec_dir"
     exec "${final_cmd[@]}"
@@ -862,35 +912,14 @@ prompt_new_prefix_name() {
     printf '%s\n' "$new_name"
 }
 
-write_windows_launcher() {
-    local launcher_path="$1"
-    local target_path="$2"
-    local proton_dir="$3"
-    local prefix_dir="$4"
-
-    cat <<EOF > "$launcher_path"
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec "$SCRIPT_PATH" \\
-  --action launch \\
-  --binary "$target_path" \\
-  --proton "$proton_dir" \\
-  --prefix "$prefix_dir" \\
-  "\$@"
-EOF
-    chmod +x "$launcher_path"
-}
-
 run_proton_flow() {
     local target_path="$1"
 
     local TARGET
     TARGET=$(realpath "$target_path")
-    local TARGET_DIR TARGET_BASE WINDOWS_LAUNCHER
+    local TARGET_DIR TARGET_BASE
     TARGET_DIR=$(dirname "$TARGET")
     TARGET_BASE=$(basename "$TARGET")
-    WINDOWS_LAUNCHER="$TARGET_DIR/Proton_Windows_Launcher.sh"
 
     local PROTON_DIR=""
     if [[ -n "$CLI_PROTON_DIR" ]]; then
@@ -933,6 +962,9 @@ run_proton_flow() {
         fi
     fi
 
+    local GAMESCOPE_MODE
+    GAMESCOPE_MODE=$(choose_gamescope_mode) || exit 0
+
     if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
         export DXVK_HDR="${DXVK_HDR:-1}"
         export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
@@ -973,8 +1005,6 @@ run_proton_flow() {
     }
     trap cleanup EXIT INT TERM
 
-    write_windows_launcher "$WINDOWS_LAUNCHER" "$TARGET" "$PROTON_DIR" "$PREFIX_DIR"
-
     cd "$TARGET_DIR"
 
     local proton_cmd=()
@@ -984,7 +1014,7 @@ run_proton_flow() {
     esac
 
     local final_cmd=()
-    build_gamescope_cmd final_cmd "${proton_cmd[@]}"
+    build_gamescope_cmd final_cmd "$GAMESCOPE_MODE" "${proton_cmd[@]}"
 
     local EXIT_CODE=0
     set +e
