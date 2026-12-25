@@ -180,8 +180,95 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+is_gamescope_session_running() {
+    if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]]; then
+        return 0
+    fi
+
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1; then
+        return 0
+    fi
+
+    return 1
+}
+
 has_gui() {
-    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || is_gamescope_session_running
+}
+
+gui_dialog_backend() {
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        printf 'kdialog\n'
+        return 0
+    fi
+    if has_gui && command -v zenity >/dev/null 2>&1; then
+        printf 'zenity\n'
+        return 0
+    fi
+    return 1
+}
+
+run_gui_dialog() {
+    local backend
+    backend=$(gui_dialog_backend) || return 1
+
+    local mode="$1"
+    shift
+
+    if [[ "$backend" == "kdialog" ]]; then
+        case "$mode" in
+            menu)
+                local title="$1" prompt="$2"
+                shift 2
+                kdialog --title "$title" --menu "$prompt" "$@" </dev/null 2>/dev/null
+                ;;
+            dir)
+                local start_dir="$1" title="$2"
+                kdialog --getexistingdirectory "$start_dir" "$title" </dev/null 2>/dev/null
+                ;;
+            file)
+                local title="$1" start_dir="$2" filter="$3"
+                kdialog --title "$title" --getopenfilename "$start_dir" "$filter" </dev/null 2>/dev/null
+                ;;
+            input)
+                local title="$1" prompt="$2" default_val="$3"
+                kdialog --title "$title" --inputbox "$prompt" "$default_val" </dev/null 2>/dev/null
+                ;;
+            notify)
+                local kind="$1" title="$2" msg="$3"
+                kdialog --title "$title" --"${kind}" "$msg" </dev/null 2>/dev/null || true
+                ;;
+        esac
+    else
+        local -a z_env=(env GDK_BACKEND=x11)
+        case "$mode" in
+            menu)
+                local title="$1" prompt="$2" width="$3" height="$4"
+                shift 4
+                "${z_env[@]}" zenity --list --title="$title" \
+                    --text="$prompt" \
+                    --print-column=1 --hide-column=1 \
+                    --width="$width" --height="$height" \
+                    "$@" </dev/null 2>/dev/null
+                ;;
+            dir)
+                local start_dir="$1" title="$2"
+                "${z_env[@]}" zenity --file-selection --directory --filename="$start_dir" --title="$title" </dev/null 2>/dev/null
+                ;;
+            file)
+                local title="$1" start_dir="$2"
+                "${z_env[@]}" zenity --file-selection --title="$title" --filename="$start_dir" </dev/null 2>/dev/null
+                ;;
+            input)
+                local title="$1" prompt="$2"
+                "${z_env[@]}" zenity --entry --title="$title" --text="$prompt" </dev/null 2>/dev/null
+                ;;
+            notify)
+                local kind="$1" title="$2" msg="$3"
+                "${z_env[@]}" zenity --"${kind}" --title="$title" --text="$msg" </dev/null 2>/dev/null || true
+                ;;
+        esac
+    fi
 }
 
 notify_message() {
@@ -189,10 +276,8 @@ notify_message() {
     local title="$2"
     local msg="$3"
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        kdialog --title "$title" --"${kind}" "$msg" 2>/dev/null || true
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        zenity --"${kind}" --title="$title" --text="$msg" 2>/dev/null || true
+    if gui_dialog_backend >/dev/null 2>&1; then
+        run_gui_dialog notify "$kind" "$title" "$msg"
     else
         echo "$title: $msg" >&2
     fi
@@ -211,51 +296,27 @@ load_settings() {
     fi
 }
 
-is_gamescope_session_running() {
-    if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]]; then
-        return 0
-    fi
-
-    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1; then
-        return 0
-    fi
-
-    return 1
-}
-
 choose_gamescope_mode() {
     if [[ -n "$CLI_GAMESCOPE" ]]; then
         printf '%s\n' "$CLI_GAMESCOPE"
         return 0
     fi
 
-    local choice=""
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        choice=$(kdialog --title "Gamescope" --menu "Select Gamescope mode:" \
+    local backend choice=""
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
+        choice=$(run_gui_dialog menu "Gamescope" "Select Gamescope mode:" \
             "enabled" "Enabled" \
-            "disabled" "Disabled" 2>/dev/null) || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        choice=$(zenity --list --title="Gamescope" \
-            --text="Select Gamescope mode:" \
+            "disabled" "Disabled") || return 1
+    else
+        choice=$(run_gui_dialog menu "Gamescope" "Select Gamescope mode:" 380 220 \
             --column="Mode" --column="Label" \
             "enabled" "Enabled" \
-            "disabled" "Disabled" \
-            --print-column=1 --hide-column=1 \
-            --width=380 --height=220 2>/dev/null) || return 1
-    else
-        echo "=== Gamescope ===" >&2
-        echo "  1) Enabled" >&2
-        echo "  2) Disabled" >&2
-        local num=""
-        while true; do
-            printf "Enter selection [1-2]: " >&2
-            read -r num || return 1
-            case "$num" in
-                1) choice="enabled"; break ;;
-                2) choice="disabled"; break ;;
-                *) echo "Invalid selection. Try again." >&2 ;;
-            esac
-        done
+            "disabled" "Disabled") || return 1
     fi
 
     [[ -n "$choice" ]] || return 1
@@ -331,34 +392,22 @@ choose_main_action() {
 
     local opt_launch="Launch Game"
     local opt_link="Create Links"
-    local choice=""
+    local backend choice=""
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        choice=$(kdialog --title "SteamOS Launcher" --menu "Select an action:" \
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
+        choice=$(run_gui_dialog menu "SteamOS Launcher" "Select an action:" \
             "launch" "$opt_launch" \
-            "link" "$opt_link" 2>/dev/null) || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        choice=$(zenity --list --title="SteamOS Launcher" \
-            --text="Select an action:" \
+            "link" "$opt_link") || return 1
+    else
+        choice=$(run_gui_dialog menu "SteamOS Launcher" "Select an action:" 420 220 \
             --column="Action" --column="Description" \
             "launch" "$opt_launch" \
-            "link" "$opt_link" \
-            --print-column=1 --hide-column=1 \
-            --width=420 --height=220 2>/dev/null) || return 1
-    else
-        echo "=== SteamOS Launcher ===" >&2
-        echo "  1) $opt_launch" >&2
-        echo "  2) $opt_link" >&2
-        local num=""
-        while true; do
-            printf "Enter selection [1-2]: " >&2
-            read -r num || return 1
-            case "$num" in
-                1) choice="launch"; break ;;
-                2) choice="link"; break ;;
-                *) echo "Invalid selection. Try again." >&2 ;;
-            esac
-        done
+            "link" "$opt_link") || return 1
     fi
 
     [[ -n "$choice" ]] || return 1
@@ -369,33 +418,23 @@ choose_main_action() {
 # Create Links Workflow (from steamos-linkallgames-loader.sh)
 # ==============================================================================
 select_source_dir() {
-    local chosen=""
-
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        if chosen=$(kdialog --getexistingdirectory "/" "Select Source Root Folder" 2>/dev/null); then
-            if [[ -n "$chosen" ]]; then
-                printf '%s\n' "$chosen"
-                return 0
-            fi
-        fi
-        echo "Error: No folder selected in kdialog." >&2
-        return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        if chosen=$(zenity --file-selection --directory --filename="/" --title="Select Source Root Folder" 2>/dev/null); then
-            if [[ -n "$chosen" ]]; then
-                printf '%s\n' "$chosen"
-                return 0
-            fi
-        fi
-        echo "Error: No folder selected in zenity." >&2
-        return 1
-    elif [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
+    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
         printf '%s\n' "$CLI_ROOT_SOURCE_PATH"
         return 0
-    else
-        echo "Error: Neither kdialog nor zenity is available, and --root-source-path was not provided." >&2
-        return 1
     fi
+
+    local chosen=""
+    chosen=$(run_gui_dialog dir "/" "Select Source Root Folder") || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required or selection was cancelled." >&2
+        return 1
+    }
+    if [[ -n "$chosen" ]]; then
+        printf '%s\n' "$chosen"
+        return 0
+    fi
+
+    echo "Error: No folder selected in GUI dialog." >&2
+    return 1
 }
 
 run_create_links() {
@@ -524,25 +563,17 @@ run_create_links() {
 # ==============================================================================
 choose_target_binary() {
     local start_dir="${1:-$START_DIR}"
-    local bin_path=""
+    local backend bin_path=""
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        bin_path=$(kdialog --title "Select Game Binary" --getopenfilename "$start_dir" "*" 2>/dev/null) || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        bin_path=$(zenity --file-selection --title="Select Game Binary" --filename="$start_dir/" 2>/dev/null) || return 1
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
+        bin_path=$(run_gui_dialog file "Select Game Binary" "$start_dir" "*") || return 1
     else
-        echo "=== Select Game Binary ===" >&2
-        while true; do
-            printf "Enter path to binary [%s]: " "$start_dir" >&2
-            read -r bin_path || return 1
-            bin_path="${bin_path%\"}"
-            bin_path="${bin_path#\"}"
-            bin_path="${bin_path%\'}"
-            bin_path="${bin_path#\'}"
-            bin_path="${bin_path/#\~/$HOME}"
-            [[ -f "$bin_path" ]] && break
-            echo "File not found: $bin_path" >&2
-        done
+        bin_path=$(run_gui_dialog file "Select Game Binary" "$start_dir/") || return 1
     fi
 
     [[ -n "$bin_path" ]] || return 1
@@ -621,47 +652,34 @@ choose_linux_runtime_entry() {
         labels+=("$label")
     done
 
-    local chosen_idx=""
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
+    local backend chosen_idx=""
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
         local -a kd_args=()
         local i
         for i in "${!labels[@]}"; do
             kd_args+=("$i" "${labels[$i]}")
         done
-        chosen_idx=$(kdialog --title "Select Steam Linux Runtime" \
-            --menu "Select a Steam Runtime compatibility layer:" \
-            "${kd_args[@]}" 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        chosen_idx=$(run_gui_dialog menu "Select Steam Linux Runtime" \
+            "Select a Steam Runtime compatibility layer:" \
+            "${kd_args[@]}") || return 1
+    else
         local -a z_rows=()
         local i
         for i in "${!labels[@]}"; do
             z_rows+=("$i" "${labels[$i]}")
         done
-        chosen_idx=$(zenity --list --title="Select Steam Linux Runtime" \
-            --text="Select a Steam Runtime compatibility layer:" \
+        chosen_idx=$(run_gui_dialog menu "Select Steam Linux Runtime" \
+            "Select a Steam Runtime compatibility layer:" 560 320 \
             --column="ID" --column="Runtime" \
-            "${z_rows[@]}" --print-column=1 --hide-column=1 \
-            --width=560 --height=320 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    else
-        echo "=== Select Steam Linux Runtime ===" >&2
-        local i
-        for i in "${!labels[@]}"; do
-            printf "  %d) %s\n" "$((i + 1))" "${labels[$i]}" >&2
-        done
-        local num=""
-        while true; do
-            printf "Enter selection [1-%d]: " "${#labels[@]}" >&2
-            read -r num || return 1
-            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#labels[@]} )); then
-                chosen_idx=$((num - 1))
-                break
-            fi
-            echo "Invalid selection. Try again." >&2
-        done
+            "${z_rows[@]}") || return 1
     fi
 
+    [[ -n "$chosen_idx" ]] || return 1
     printf '%s\n' "${entries[$chosen_idx]}"
 }
 
@@ -696,47 +714,34 @@ choose_proton_entry() {
         labels+=("$label")
     done
 
-    local chosen_idx=""
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
+    local backend chosen_idx=""
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
         local -a kd_args=()
         local i
         for i in "${!labels[@]}"; do
             kd_args+=("$i" "${labels[$i]}")
         done
-        chosen_idx=$(kdialog --title "Select Proton" \
-            --menu "Select a Proton compatibility tool:" \
-            "${kd_args[@]}" 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
+        chosen_idx=$(run_gui_dialog menu "Select Proton" \
+            "Select a Proton compatibility tool:" \
+            "${kd_args[@]}") || return 1
+    else
         local -a z_rows=()
         local i
         for i in "${!labels[@]}"; do
             z_rows+=("$i" "${labels[$i]}")
         done
-        chosen_idx=$(zenity --list --title="Select Proton" \
-            --text="Select a Proton compatibility tool:" \
+        chosen_idx=$(run_gui_dialog menu "Select Proton" \
+            "Select a Proton compatibility tool:" 560 320 \
             --column="ID" --column="Proton" \
-            "${z_rows[@]}" --print-column=1 --hide-column=1 \
-            --width=560 --height=320 2>/dev/null) || return 1
-        [[ -n "$chosen_idx" ]] || return 1
-    else
-        echo "=== Select Proton ===" >&2
-        local i
-        for i in "${!labels[@]}"; do
-            printf "  %d) %s\n" "$((i + 1))" "${labels[$i]}" >&2
-        done
-        local num=""
-        while true; do
-            printf "Enter selection [1-%d]: " "${#labels[@]}" >&2
-            read -r num || return 1
-            if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#labels[@]} )); then
-                chosen_idx=$((num - 1))
-                break
-            fi
-            echo "Invalid selection. Try again." >&2
-        done
+            "${z_rows[@]}") || return 1
     fi
 
+    [[ -n "$chosen_idx" ]] || return 1
     printf '%s\n' "${entries[$chosen_idx]}"
 }
 
@@ -852,8 +857,14 @@ pick_prefix_menu() {
     shift
     local -a existing=("$@")
     local create_label="Create New Prefix..."
+    local backend
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        exit 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
         local -a args=()
         local item
         for item in "${existing[@]}"; do
@@ -861,34 +872,21 @@ pick_prefix_menu() {
         done
         args+=("$CREATE_PFX_SENTINEL" "$create_label")
         local sel
-        sel=$(kdialog --title "Select Prefix" --menu "Select Prefix:" "${args[@]}")
+        sel=$(run_gui_dialog menu "Select Prefix" "Select Prefix:" "${args[@]}")
         [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
         printf '%s\n' "$sel"
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
+    else
         local -a rows=("${existing[@]}")
         rows+=("$create_label")
         local sel
-        sel=$(zenity --list --title="Select Prefix" --text="Select Prefix:" --column="Name" "${rows[@]}")
+        sel=$(run_gui_dialog menu "Select Prefix" "Select Prefix:" 460 320 \
+            --column="Name" "${rows[@]}")
         [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
         if [[ "$sel" == "$create_label" ]]; then
             printf '%s\n' "$CREATE_PFX_SENTINEL"
         else
             printf '%s\n' "$sel"
         fi
-    else
-        local -a opts=("${existing[@]}")
-        opts+=("$create_label")
-        local opt
-        select opt in "${opts[@]}"; do
-            if [[ -n "${opt:-}" ]]; then
-                if [[ "$opt" == "$create_label" ]]; then
-                    printf '%s\n' "$CREATE_PFX_SENTINEL"
-                else
-                    printf '%s\n' "$opt"
-                fi
-                break
-            fi
-        done
     fi
 }
 
@@ -896,13 +894,10 @@ prompt_new_prefix_name() {
     local base_dir="$1"
     local new_name=""
 
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        new_name=$(kdialog --title "Create New Prefix" --inputbox "Enter new prefix name under:\n$base_dir" "")
-    elif has_gui && command -v zenity >/dev/null 2>&1; then
-        new_name=$(zenity --entry --title="Create New Prefix" --text="Enter new prefix name under:\n$base_dir")
-    else
-        read -rp "New prefix name under '$base_dir': " new_name
-    fi
+    new_name=$(run_gui_dialog input "Create New Prefix" "Enter new prefix name under:\n$base_dir" "") || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required or cancelled." >&2
+        exit 1
+    }
 
     new_name="${new_name#"${new_name%%[![:space:]]*}"}"
     new_name="${new_name%"${new_name##*[![:space:]]}"}"
