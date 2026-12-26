@@ -94,11 +94,6 @@ apply_system_profile() {
         echo "export RT_PRIO_SOUND=90"
         echo "export RT_PRIO_PIPEWIRE=85"
         echo ""
-        echo "export ENABLE_HDR=0"
-        echo "export HDR_SDR=300"
-        echo "export HDR_TONEMAP=300"
-        echo "export HDR_MAX=800"
-        echo ""
 
         case "$profile" in
             "amd")
@@ -135,15 +130,8 @@ apply_system_profile() {
                 ;;
         esac
 
-        if [[ "$profile" == "nvidia-foss" ]]; then
-            echo "export PROTON_ENABLE_HDR=0"
-        else
-            echo "export PROTON_ENABLE_HDR=1"
-        fi
-        echo "export DXVK_HDR=1"
         echo "export vblank_mode=0"
         echo "export VKD3D_CONFIG=dxr"
-        echo "export WINENTSYNC=1"
         echo "export PROTON_USE_NTSYNC=1"
         echo "export PROTON_USE_WOW64=0"
 

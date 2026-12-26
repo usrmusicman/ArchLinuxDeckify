@@ -19,27 +19,25 @@ show_help() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
 
-Thin dispatcher for SteamOS game launching and linking scripts.
+Thin dispatcher for SteamOS game launching and global linking scripts.
 Default BASEDIR: /opt/steamos-session
 
 General Options:
-  --action <launch|link|link-script>   Select target script without initial prompt
-  -h, --help                           Show this help message and exit
+  --action <launch|link>         Select target script without initial prompt
+  -h, --help                     Show this help message and exit
 
 Forwarded to steamos-game-link-generator:
-  --root-source-path <dir>             Global link source root
-  --link-script-dir <dir>              Local Game/ + Config/ root folder
-  --link-type <linux|proton>           Local link script style
+  --root-source-path <dir>       Global link source root
 
 Forwarded to steamos-game-exec:
-  -b, --binary <path>                  Target binary/script or .exe/.bat/.cmd
-  -r, --runtime <path>                 Steam Linux Runtime entrypoint
-      --no-runtime                     Run Linux binary directly
-  -p, --proton <dir>                   Proton version directory
-  -d, --prefix <dir>                   Existing Proton prefix directory
-      --create-pfx <dir>               New Proton prefix directory
-      --gamescope <mode>               Gamescope mode: enabled or disabled
-      --no-gamescope                   Shortcut for --gamescope disabled
+  -b, --binary <path>            Target binary/script or .exe/.bat/.cmd
+  -r, --runtime <path>           Steam Linux Runtime entrypoint
+      --no-runtime               Run Linux binary directly
+  -p, --proton <dir>             Proton version directory
+  -d, --prefix <dir>             Existing Proton prefix directory
+      --create-pfx <dir>         New Proton prefix directory
+      --gamescope <mode>         Gamescope mode: enabled or disabled
+      --no-gamescope             Shortcut for --gamescope disabled
 EOF
 }
 
@@ -76,8 +74,7 @@ choose_main_action() {
     if has_gui && command -v kdialog >/dev/null 2>&1; then
         kdialog --title "SteamOS Launcher" --menu "Select an action:" \
             "launch" "Launch Game" \
-            "link" "Create Links" \
-            "link-script" "Create Link Script" </dev/null 2>/dev/null
+            "link" "Create Links" </dev/null 2>/dev/null
         return 0
     fi
 
@@ -85,11 +82,10 @@ choose_main_action() {
         local -a z_env=(env)
         [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
         "${z_env[@]}" zenity --list --title="SteamOS Launcher" --text="Select an action:" \
-            --print-column=1 --hide-column=1 --width=460 --height=320 \
+            --print-column=1 --hide-column=1 --width=460 --height=260 \
             --column="Action" --column="Description" \
             "launch" "Launch Game" \
-            "link" "Create Links" \
-            "link-script" "Create Link Script" </dev/null 2>/dev/null
+            "link" "Create Links" </dev/null 2>/dev/null
         return 0
     fi
 
@@ -113,13 +109,7 @@ case "${ACTION,,}" in
         [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
         BASEDIR="$BASEDIR" \
         DEST_PORTS_DIR="$DEST_PORTS_DIR" \
-        exec "$LINK_SCRIPT" --mode link "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
-        ;;
-    link-script|link_script|create-link-script|create_link_script|"create link script")
-        [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
-        BASEDIR="$BASEDIR" \
-        DEST_PORTS_DIR="$DEST_PORTS_DIR" \
-        exec "$LINK_SCRIPT" --mode link-script "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+        exec "$LINK_SCRIPT" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
         ;;
     *)
         echo "Error: Unknown action '$ACTION'." >&2

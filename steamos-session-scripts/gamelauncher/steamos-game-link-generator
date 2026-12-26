@@ -3,75 +3,31 @@ set -euo pipefail
 
 BASEDIR="${BASEDIR:-/opt/steamos-session}"
 DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
-MODE=""
 CLI_ROOT_SOURCE_PATH=""
-CLI_TARGET_DIR=""
-CLI_LINK_TYPE=""
-
-normalize_link_type() {
-    case "${1,,}" in
-        linux|native|linux-native|linux_native) printf 'linux\n'; return 0 ;;
-        proton|windows|win|windows-proton) printf 'proton\n'; return 0 ;;
-        *) return 1 ;;
-    esac
-}
 
 show_help() {
     cat <<EOF
-Usage: $(basename "$0") [OPTIONS]
+Usage: $(basename "$0") [--root-source-path <dir>] [-h|--help]
 
-Global link manager and local GameLinker script generator.
+Mass global link manager for PC ports under:
+  $DEST_PORTS_DIR
 Default BASEDIR: /opt/steamos-session
-
-Options:
-  --mode <link|link-script>     Operation mode
-  --root-source-path <dir>      Source root directory for global link creation
-  --link-script-dir <dir>       Root folder containing Game/ and Config/
-  --target-dir <dir>            Alias for --link-script-dir
-  --link-type <linux|proton>    Target script type: linux or proton
-  -h, --help                    Show this help message
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --mode)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
-            MODE="$2"; shift 2 ;;
-        --mode=*)
-            MODE="${1#*=}"; shift ;;
         --root-source-path)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
             CLI_ROOT_SOURCE_PATH="$2"; shift 2 ;;
         --root-source-path=*)
             CLI_ROOT_SOURCE_PATH="${1#*=}"; shift ;;
-        --link-script-dir|--target-dir)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
-            CLI_TARGET_DIR="$2"; shift 2 ;;
-        --link-script-dir=*|--target-dir=*)
-            CLI_TARGET_DIR="${1#*=}"; shift ;;
-        --link-type)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires 'linux' or 'proton'." >&2; exit 1; }
-            CLI_LINK_TYPE=$(normalize_link_type "$2") || { echo "Error: Invalid --link-type '$2'." >&2; exit 1; }
-            shift 2 ;;
-        --link-type=*)
-            raw_lt="${1#*=}"
-            CLI_LINK_TYPE=$(normalize_link_type "$raw_lt") || { echo "Error: Invalid --link-type '$raw_lt'." >&2; exit 1; }
-            shift ;;
         -h|--help)
             show_help; exit 0 ;;
         *)
             echo "Error: Unknown option '$1'." >&2; exit 1 ;;
     esac
 done
-
-if [[ -z "$MODE" ]]; then
-    if [[ -n "$CLI_TARGET_DIR" || -n "$CLI_LINK_TYPE" ]]; then
-        MODE="link-script"
-    else
-        MODE="link"
-    fi
-fi
 
 is_gamescope_session_running() {
     [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]] && return 0
@@ -88,38 +44,12 @@ gui_dialog_backend() {
     return 1
 }
 
-notify_gui_error() {
-    local title="$1" msg="$2"
-    local backend
-    if backend=$(gui_dialog_backend 2>/dev/null); then
-        if [[ "$backend" == "kdialog" ]]; then
-            kdialog --title "$title" --error "$msg" </dev/null 2>/dev/null || true
-        else
-            local -a z_env=(env)
-            [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
-            "${z_env[@]}" zenity --error --title="$title" --text="$msg" --width=460 </dev/null 2>/dev/null || true
-        fi
+select_source_dir() {
+    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
+        printf '%s\n' "$CLI_ROOT_SOURCE_PATH"
+        return 0
     fi
-    printf 'Error: %s\n' "$msg" >&2
-}
 
-notify_gui_info() {
-    local title="$1" msg="$2"
-    local backend
-    if backend=$(gui_dialog_backend 2>/dev/null); then
-        if [[ "$backend" == "kdialog" ]]; then
-            kdialog --title "$title" --msgbox "$msg" </dev/null 2>/dev/null || true
-        else
-            local -a z_env=(env)
-            [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
-            "${z_env[@]}" zenity --info --title="$title" --text="$msg" --width=460 </dev/null 2>/dev/null || true
-        fi
-    fi
-    printf '%s\n' "$msg"
-}
-
-choose_folder_dialog() {
-    local title="$1" start_dir="${2:-/}"
     local backend chosen=""
     backend=$(gui_dialog_backend) || {
         echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
@@ -127,202 +57,20 @@ choose_folder_dialog() {
     }
 
     if [[ "$backend" == "kdialog" ]]; then
-        chosen=$(kdialog --getexistingdirectory "$start_dir" "$title" </dev/null 2>/dev/null) || return 1
+        chosen=$(kdialog --getexistingdirectory "/" "Select Source Root Folder" </dev/null 2>/dev/null) || return 1
     else
         local -a z_env=(env)
         [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
-        chosen=$("${z_env[@]}" zenity --file-selection --directory --filename="$start_dir" --title="$title" </dev/null 2>/dev/null) || return 1
+        chosen=$("${z_env[@]}" zenity --file-selection --directory --filename="/" --title="Select Source Root Folder" </dev/null 2>/dev/null) || return 1
     fi
 
-    [[ -n "$chosen" ]] || return 1
+    [[ -n "$chosen" ]] || { echo "Error: No folder selected in GUI dialog." >&2; return 1; }
     printf '%s\n' "$chosen"
-}
-
-choose_link_type_dialog() {
-    if [[ -n "$CLI_LINK_TYPE" ]]; then
-        printf '%s\n' "$CLI_LINK_TYPE"
-        return 0
-    fi
-
-    local backend choice=""
-    backend=$(gui_dialog_backend) || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required or pass --link-type <linux|proton>." >&2
-        return 1
-    }
-
-    if [[ "$backend" == "kdialog" ]]; then
-        choice=$(kdialog --title "Create Link Script" --menu "Select symlink script type:" \
-            "linux" "Linux Native (GameLinkerLinux.sh)" \
-            "proton" "Proton / Windows (GameLinkerProton.sh)" </dev/null 2>/dev/null) || return 1
-    else
-        local -a z_env=(env)
-        [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
-        choice=$("${z_env[@]}" zenity --list --title="Create Link Script" --text="Select symlink script type:" \
-            --print-column=1 --hide-column=1 --width=480 --height=260 \
-            --column="Type" --column="Description" \
-            "linux" "Linux Native (GameLinkerLinux.sh)" \
-            "proton" "Proton / Windows (GameLinkerProton.sh)" </dev/null 2>/dev/null) || return 1
-    fi
-
-    [[ -n "$choice" ]] || return 1
-    normalize_link_type "$choice"
-}
-
-write_linux_linker_script() {
-    local out_file="$1"
-    cat <<'EOF' > "$out_file"
-#!/usr/bin/env bash
-set -euo pipefail
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-
-SOURCE_GAME="${SOURCE_GAME:-Game}"
-SOURCE_CONFIG="${SOURCE_CONFIG:-Config}"
-
-GAME_DIR="${SCRIPT_DIR}/${SOURCE_GAME}"
-CONFIG_DIR="${SCRIPT_DIR}/${SOURCE_CONFIG}"
-
-CONFIG_HOME_PATH="${XDG_CONFIG_HOME:-${HOME}/.config}"
-DATA_HOME_PATH="${XDG_DATA_HOME:-${HOME}/.local/share}"
-DEST_CONFIG="${DEST_CONFIG:-vkquake}"
-DEST_GAME="${DEST_GAME:-vkquake}"
-
-DEST_CONFIG_DIR="${DEST_CONFIG_DIR:-${CONFIG_HOME_PATH}/${DEST_CONFIG}}"
-DEST_GAME_DIR="${DEST_GAME_DIR:-${DATA_HOME_PATH}/${DEST_GAME}}"
-
-require_non_empty() {
-  local var_name="$1"
-  local var_val="$2"
-  if [[ -z "${var_val}" ]]; then
-    printf 'Error: %s is empty.\n' "${var_name}" >&2
-    exit 1
-  fi
-}
-
-require_non_empty "SCRIPT_DIR" "${SCRIPT_DIR}"
-require_non_empty "SOURCE_GAME" "${SOURCE_GAME}"
-require_non_empty "SOURCE_CONFIG" "${SOURCE_CONFIG}"
-require_non_empty "GAME_DIR" "${GAME_DIR}"
-require_non_empty "CONFIG_DIR" "${CONFIG_DIR}"
-require_non_empty "DEST_CONFIG_DIR" "${DEST_CONFIG_DIR}"
-require_non_empty "DEST_GAME_DIR" "${DEST_GAME_DIR}"
-
-mkdir -p -- \
-  "${CONFIG_DIR}" \
-  "${GAME_DIR}" \
-  "$(dirname -- "${DEST_CONFIG_DIR}")" \
-  "$(dirname -- "${DEST_GAME_DIR}")"
-
-if [[ -L "${DEST_CONFIG_DIR}" ]]; then
-  rm -f -- "${DEST_CONFIG_DIR}"
-fi
-ln -sfn -- "${CONFIG_DIR}" "${DEST_CONFIG_DIR}"
-
-if [[ -L "${DEST_GAME_DIR}" ]]; then
-  rm -f -- "${DEST_GAME_DIR}"
-fi
-ln -sfn -- "${GAME_DIR}" "${DEST_GAME_DIR}"
-EOF
-    chmod +x "$out_file"
-}
-
-write_proton_linker_script() {
-    local out_file="$1"
-    local game_slug="$2"
-    cat <<EOF > "$out_file"
-#!/usr/bin/env bash
-set -euo pipefail
-
-SCRIPT_DIR="\$(cd -- "\$(dirname -- "\${BASH_SOURCE[0]}")" && pwd -P)"
-
-SOURCE_GAME="\${SOURCE_GAME:-Game}"
-SOURCE_CONFIG="\${SOURCE_CONFIG:-Config}"
-
-GAME_DIR="\${SCRIPT_DIR}/\${SOURCE_GAME}"
-CONFIG_DIR="\${SCRIPT_DIR}/\${SOURCE_CONFIG}"
-
-PREFIX_ROOT="\${HOME}/.proton_prefixes/proton_recomps"
-PFX_DIR="\${PREFIX_ROOT}/pfx"
-PREFIX_USERS_DIR="\${PFX_DIR}/drive_c/users/steamuser"
-
-PREFIX_CONFIG_DEST="\${PREFIX_CONFIG_DEST:-\$SCRIPT_DIR/Game/save}"
-PREFIX_GAME_DEST="\${PREFIX_GAME_DEST:-\${PREFIX_USERS_DIR}/AppData/Local/${game_slug}}"
-
-require_non_empty() {
-  local var_name="\$1"
-  local var_val="\$2"
-  if [[ -z "\${var_val}" ]]; then
-    printf 'Error: %s is empty.\n' "\${var_name}" >&2
-    exit 1
-  fi
-}
-
-require_non_empty "SCRIPT_DIR" "\${SCRIPT_DIR}"
-require_non_empty "SOURCE_GAME" "\${SOURCE_GAME}"
-require_non_empty "SOURCE_CONFIG" "\${SOURCE_CONFIG}"
-require_non_empty "GAME_DIR" "\${GAME_DIR}"
-require_non_empty "CONFIG_DIR" "\${CONFIG_DIR}"
-require_non_empty "PREFIX_CONFIG_DEST" "\${PREFIX_CONFIG_DEST}"
-require_non_empty "PREFIX_GAME_DEST" "\${PREFIX_GAME_DEST}"
-
-mkdir -p -- \\
-  "\${CONFIG_DIR}" \\
-  "\${GAME_DIR}" \\
-  "\${PFX_DIR}" \\
-  "\$(dirname -- "\${PREFIX_CONFIG_DEST}")" \\
-  "\$(dirname -- "\${PREFIX_GAME_DEST}")"
-
-ln -sfn -- "\${CONFIG_DIR}" "\${PREFIX_CONFIG_DEST}"
-ln -sfn -- "\${GAME_DIR}" "\${PREFIX_GAME_DEST}"
-EOF
-    chmod +x "$out_file"
-}
-
-run_create_link_script() {
-    local raw_root=""
-    if [[ -n "$CLI_TARGET_DIR" ]]; then
-        raw_root="$CLI_TARGET_DIR"
-    else
-        raw_root=$(choose_folder_dialog "Select Game Root Folder (must contain Game/ and Config/)" "$DEST_PORTS_DIR") || exit 0
-    fi
-
-    [[ -d "$raw_root" ]] || {
-        notify_gui_error "Invalid Folder" "Selected path '$raw_root' is not a valid directory."
-        exit 1
-    }
-
-    local root_real
-    root_real=$(realpath "$raw_root")
-
-    if [[ ! -d "${root_real}/Game" || ! -d "${root_real}/Config" ]]; then
-        notify_gui_error "Missing Required Folders" "Selected folder '$root_real' must contain both 'Game' and 'Config' directories directly underneath it."
-        exit 1
-    fi
-
-    local link_type
-    link_type=$(choose_link_type_dialog) || exit 0
-
-    local game_name out_script
-    game_name=$(basename "$root_real")
-
-    if [[ "$link_type" == "linux" ]]; then
-        out_script="${root_real}/GameLinkerLinux.sh"
-        write_linux_linker_script "$out_script"
-    else
-        out_script="${root_real}/GameLinkerProton.sh"
-        write_proton_linker_script "$out_script" "$game_name"
-    fi
-
-    notify_gui_info "Link Script Created" "Generated: $out_script"
 }
 
 run_create_links() {
     local selected_src
-    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
-        selected_src="$CLI_ROOT_SOURCE_PATH"
-    else
-        selected_src=$(choose_folder_dialog "Select Source Root Folder" "/") || exit 1
-    fi
+    selected_src=$(select_source_dir) || exit 1
 
     [[ -d "$selected_src" ]] || { echo "Error: Selected source path '$selected_src' is not a valid directory." >&2; exit 1; }
 
@@ -430,8 +178,4 @@ run_create_links() {
     [[ "$FAILED" -gt 0 ]] && exit 1
 }
 
-case "$MODE" in
-    link)        run_create_links ;;
-    link-script) run_create_link_script ;;
-    *)           echo "Error: Unknown mode '$MODE'." >&2; exit 1 ;;
-esac
+run_create_links

@@ -211,10 +211,6 @@ run_linux_flow() {
     [[ -x "$exec_path" ]] || chmod +x "$exec_path" 2>/dev/null || exit 1
     [[ "$STEAM_RUNTIME_DISABLED" != "true" && -n "$SELECTED_RUNTIME" && ! -x "$SELECTED_RUNTIME" ]] && exit 1
 
-    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
-        export DXVK_HDR="${DXVK_HDR:-1}" PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}" ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
-    fi
-
     local -a target_cmd=()
     if [[ "$STEAM_RUNTIME_DISABLED" == "true" || -z "$SELECTED_RUNTIME" ]]; then
         target_cmd=("$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
@@ -276,9 +272,6 @@ run_proton_flow() {
         fi
     fi
 
-    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
-        export DXVK_HDR="${DXVK_HDR:-1}" PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}" ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
-    fi
     export STEAM_COMPAT_DATA_PATH="$PREFIX_DIR" STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT_DIR"
 
     local WINESERVER_BIN="$PROTON_DIR/files/bin/wineserver" COMPAT_PREFIX_DIR="$PREFIX_DIR/pfx" LAUNCH_PID="" CLEANED_UP=0
