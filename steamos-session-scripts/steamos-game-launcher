@@ -1,23 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Shared & default paths
-STEAM_ROOT_DIR="${STEAM_ROOT_DIR:-$HOME/.local/share/Steam}"
-COMPAT_TOOLS_DIR="${COMPAT_TOOLS_DIR:-$STEAM_ROOT_DIR/compatibilitytools.d}"
-STEAMAPPS_COMMON_DIR="${STEAMAPPS_COMMON_DIR:-$STEAM_ROOT_DIR/steamapps/common}"
-PREFIXES_BASE_DIR="${PREFIXES_BASE_DIR:-$HOME/.proton_prefixes}"
+SCRIPTS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+GAMELAUNCHER_DIR="${SCRIPTS_DIR}/gamelauncher"
+LINK_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-link-generator"
+EXEC_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-exec"
+
 STEAMOS_SESSION_CONFIG="${STEAMOS_SESSION_CONFIG:-$HOME/.config/steamos-session/steamos-session-config}"
 LAUNCHPAD_SETTINGS_FILE="${LAUNCHPAD_SETTINGS_FILE:-$HOME/.config/steamos-launchpad/steamos-launchpad-settings.sh}"
 START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
 DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
 
-GAMELAUNCHER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-LINK_GENERATOR="${GAMELAUNCHER_DIR}/steamos-game-link-generator"
-
-CREATE_PFX_SENTINEL="__CREATE_NEW_PREFIX__"
-NO_RUNTIME_SENTINEL="__NO_RUNTIME__"
-
-# CLI arguments
 CLI_ACTION=""
 CLI_ROOT_SOURCE_PATH=""
 CLI_BINARY=""
@@ -32,17 +25,9 @@ EXTRA_ARGS=()
 normalize_gamescope_mode() {
     local raw="${1:-}"
     case "${raw,,}" in
-        enabled|enable|on|true|1|yes)
-            printf 'enabled\n'
-            return 0
-            ;;
-        disabled|disable|off|false|0|no|none)
-            printf 'disabled\n'
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
+        enabled|enable|on|true|1|yes) printf 'enabled\n'; return 0 ;;
+        disabled|disable|off|false|0|no|none) printf 'disabled\n'; return 0 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -50,7 +35,7 @@ show_help() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
 
-Unified SteamOS launcher and link manager.
+Unified SteamOS launcher dispatcher.
 
 General Options:
   --action <launch|link>        Skip initial dialog and run 'launch' or 'link'
@@ -75,122 +60,70 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --action)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
-            CLI_ACTION="$2"
-            shift 2
-            ;;
+            CLI_ACTION="$2"; shift 2 ;;
         --action=*)
-            CLI_ACTION="${1#*=}"
-            [[ -n "$CLI_ACTION" ]] || { echo "Error: --action requires a non-empty value." >&2; exit 1; }
-            shift
-            ;;
+            CLI_ACTION="${1#*=}"; [[ -n "$CLI_ACTION" ]] || { echo "Error: --action requires a non-empty value." >&2; exit 1; }
+            shift ;;
         --root-source-path)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
-            CLI_ROOT_SOURCE_PATH="$2"
-            shift 2
-            ;;
+            CLI_ROOT_SOURCE_PATH="$2"; shift 2 ;;
         --root-source-path=*)
-            CLI_ROOT_SOURCE_PATH="${1#*=}"
-            [[ -n "$CLI_ROOT_SOURCE_PATH" ]] || { echo "Error: --root-source-path requires a directory path." >&2; exit 1; }
-            shift
-            ;;
+            CLI_ROOT_SOURCE_PATH="${1#*=}"; [[ -n "$CLI_ROOT_SOURCE_PATH" ]] || { echo "Error: --root-source-path requires a directory path." >&2; exit 1; }
+            shift ;;
         -b|--binary)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
-            CLI_BINARY="$2"
-            shift 2
-            ;;
+            CLI_BINARY="$2"; shift 2 ;;
         --binary=*)
-            CLI_BINARY="${1#*=}"
-            [[ -n "$CLI_BINARY" ]] || { echo "Error: --binary requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
+            CLI_BINARY="${1#*=}"; [[ -n "$CLI_BINARY" ]] || { echo "Error: --binary requires a non-empty path." >&2; exit 1; }
+            shift ;;
         -r|--runtime)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
-            CLI_RUNTIME="$2"
-            shift 2
-            ;;
+            CLI_RUNTIME="$2"; shift 2 ;;
         --runtime=*)
-            CLI_RUNTIME="${1#*=}"
-            [[ -n "$CLI_RUNTIME" ]] || { echo "Error: --runtime requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
+            CLI_RUNTIME="${1#*=}"; [[ -n "$CLI_RUNTIME" ]] || { echo "Error: --runtime requires a non-empty path." >&2; exit 1; }
+            shift ;;
         --no-runtime)
-            CLI_NO_RUNTIME=1
-            shift
-            ;;
+            CLI_NO_RUNTIME=1; shift ;;
         -p|--proton)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_PROTON_DIR="$2"
-            shift 2
-            ;;
+            CLI_PROTON_DIR="$2"; shift 2 ;;
         --proton=*)
-            CLI_PROTON_DIR="${1#*=}"
-            [[ -n "$CLI_PROTON_DIR" ]] || { echo "Error: --proton requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
+            CLI_PROTON_DIR="${1#*=}"; [[ -n "$CLI_PROTON_DIR" ]] || { echo "Error: --proton requires a non-empty path." >&2; exit 1; }
+            shift ;;
         -d|--prefix)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_PREFIX_DIR="$2"
-            shift 2
-            ;;
+            CLI_PREFIX_DIR="$2"; shift 2 ;;
         --prefix=*)
-            CLI_PREFIX_DIR="${1#*=}"
-            [[ -n "$CLI_PREFIX_DIR" ]] || { echo "Error: --prefix requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
+            CLI_PREFIX_DIR="${1#*=}"; [[ -n "$CLI_PREFIX_DIR" ]] || { echo "Error: --prefix requires a non-empty path." >&2; exit 1; }
+            shift ;;
         --create-pfx)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_CREATE_PFX="$2"
-            shift 2
-            ;;
+            CLI_CREATE_PFX="$2"; shift 2 ;;
         --create-pfx=*)
-            CLI_CREATE_PFX="${1#*=}"
-            [[ -n "$CLI_CREATE_PFX" ]] || { echo "Error: --create-pfx requires a non-empty path." >&2; exit 1; }
-            shift
-            ;;
+            CLI_CREATE_PFX="${1#*=}"; [[ -n "$CLI_CREATE_PFX" ]] || { echo "Error: --create-pfx requires a non-empty path." >&2; exit 1; }
+            shift ;;
         --gamescope)
             [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires 'enabled' or 'disabled'." >&2; exit 1; }
-            CLI_GAMESCOPE=$(normalize_gamescope_mode "$2") || {
-                echo "Error: Invalid --gamescope value '$2' (expected enabled or disabled)." >&2
-                exit 1
-            }
-            shift 2
-            ;;
+            CLI_GAMESCOPE=$(normalize_gamescope_mode "$2") || { echo "Error: Invalid --gamescope value '$2'." >&2; exit 1; }
+            shift 2 ;;
         --gamescope=*)
             raw_gs="${1#*=}"
-            CLI_GAMESCOPE=$(normalize_gamescope_mode "$raw_gs") || {
-                echo "Error: Invalid --gamescope value '$raw_gs' (expected enabled or disabled)." >&2
-                exit 1
-            }
-            shift
-            ;;
+            CLI_GAMESCOPE=$(normalize_gamescope_mode "$raw_gs") || { echo "Error: Invalid --gamescope value '$raw_gs'." >&2; exit 1; }
+            shift ;;
         --no-gamescope)
-            CLI_GAMESCOPE="disabled"
-            shift
-            ;;
+            CLI_GAMESCOPE="disabled"; shift ;;
         -h|--help)
-            show_help
-            exit 0
-            ;;
+            show_help; exit 0 ;;
         --)
-            shift
-            EXTRA_ARGS+=("$@")
-            break
-            ;;
+            shift; EXTRA_ARGS+=("$@"); break ;;
         *)
-            EXTRA_ARGS+=("$1")
-            shift
-            ;;
+            EXTRA_ARGS+=("$1"); shift ;;
     esac
 done
 
 is_gamescope_session_running() {
-    if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]]; then
-        return 0
-    fi
-    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1; then
-        return 0
-    fi
-    return 1
+    [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]] && return 0
+    command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1
 }
 
 has_gui() {
@@ -198,152 +131,9 @@ has_gui() {
 }
 
 gui_dialog_backend() {
-    if has_gui && command -v kdialog >/dev/null 2>&1; then
-        printf 'kdialog\n'
-        return 0
-    fi
-    if has_gui && command -v zenity >/dev/null 2>&1; then
-        printf 'zenity\n'
-        return 0
-    fi
+    if has_gui && command -v kdialog >/dev/null 2>&1; then printf 'kdialog\n'; return 0; fi
+    if has_gui && command -v zenity >/dev/null 2>&1; then printf 'zenity\n'; return 0; fi
     return 1
-}
-
-run_gui_dialog() {
-    local backend
-    backend=$(gui_dialog_backend) || return 1
-
-    local mode="$1"
-    shift
-
-    if [[ "$backend" == "kdialog" ]]; then
-        case "$mode" in
-            menu)
-                local title="$1" prompt="$2"
-                shift 2
-                kdialog --title "$title" --menu "$prompt" "$@" </dev/null 2>/dev/null
-                ;;
-            dir)
-                local start_dir="$1" title="$2"
-                kdialog --getexistingdirectory "$start_dir" "$title" </dev/null 2>/dev/null
-                ;;
-            file)
-                local title="$1" start_dir="$2" filter="$3"
-                kdialog --title "$title" --getopenfilename "$start_dir" "$filter" </dev/null 2>/dev/null
-                ;;
-            input)
-                local title="$1" prompt="$2" default_val="$3"
-                kdialog --title "$title" --inputbox "$prompt" "$default_val" </dev/null 2>/dev/null
-                ;;
-            notify)
-                local kind="$1" title="$2" msg="$3"
-                kdialog --title "$title" --"${kind}" "$msg" </dev/null 2>/dev/null || true
-                ;;
-        esac
-    else
-        local -a z_env=(env)
-        if [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]]; then
-            z_env+=(GDK_BACKEND=x11)
-        fi
-        case "$mode" in
-            menu)
-                local title="$1" prompt="$2"
-                shift 2
-                "${z_env[@]}" zenity --list --title="$title" \
-                    --text="$prompt" \
-                    --print-column=1 --hide-column=1 \
-                    --width=460 --height=300 \
-                    "$@" </dev/null 2>/dev/null
-                ;;
-            dir)
-                local start_dir="$1" title="$2"
-                "${z_env[@]}" zenity --file-selection --directory --filename="$start_dir" --title="$title" </dev/null 2>/dev/null
-                ;;
-            file)
-                local title="$1" start_dir="$2"
-                "${z_env[@]}" zenity --file-selection --title="$title" --filename="$start_dir" </dev/null 2>/dev/null
-                ;;
-            input)
-                local title="$1" prompt="$2"
-                "${z_env[@]}" zenity --entry --title="$title" --text="$prompt" </dev/null 2>/dev/null
-                ;;
-            notify)
-                local kind="$1" title="$2" msg="$3"
-                "${z_env[@]}" zenity --"${kind}" --title="$title" --text="$msg" </dev/null 2>/dev/null || true
-                ;;
-        esac
-    fi
-}
-
-notify_message() {
-    local kind="$1"
-    local title="$2"
-    local msg="$3"
-
-    if gui_dialog_backend >/dev/null 2>&1; then
-        run_gui_dialog notify "$kind" "$title" "$msg"
-    else
-        echo "$title: $msg" >&2
-    fi
-}
-
-load_settings() {
-    if [[ -f "$STEAMOS_SESSION_CONFIG" ]]; then
-        # shellcheck disable=SC1090
-        source "$STEAMOS_SESSION_CONFIG"
-    elif [[ -f "$LAUNCHPAD_SETTINGS_FILE" ]]; then
-        # shellcheck disable=SC1090
-        source "$LAUNCHPAD_SETTINGS_FILE"
-    else
-        echo "Error: Session settings file not found at '$STEAMOS_SESSION_CONFIG' (and fallback '$LAUNCHPAD_SETTINGS_FILE' not found)." >&2
-        exit 1
-    fi
-}
-
-build_gamescope_cmd() {
-    local -n out_cmd="$1"
-    local mode="${2:-disabled}"
-    shift 2
-
-    if [[ "$mode" != "enabled" ]]; then
-        out_cmd=("$@")
-        return 0
-    fi
-
-    if is_gamescope_session_running; then
-        out_cmd=("$@")
-        return 0
-    fi
-
-    if ! command -v gamescope >/dev/null 2>&1; then
-        echo "Warning: gamescope not found in PATH; launching without gamescope wrapper." >&2
-        out_cmd=("$@")
-        return 0
-    fi
-
-    local rw="${RENDER_WIDTH:-}"
-    local rh="${RENDER_HEIGHT:-}"
-    local rr="${REFRESHRATE:-}"
-    local sw="${SCREENWIDTH:-}"
-    local sh="${SCREENHEIGHT:-}"
-
-    if [[ -z "$rw" || -z "$rh" || -z "$rr" || -z "$sw" || -z "$sh" ]]; then
-        echo "Warning: Missing gamescope display variables (RENDER_WIDTH/RENDER_HEIGHT/REFRESHRATE/SCREENWIDTH/SCREENHEIGHT); skipping wrapper." >&2
-        out_cmd=("$@")
-        return 0
-    fi
-
-    out_cmd=(
-        gamescope
-        -w "$rw"
-        -h "$rh"
-        -r "$rr"
-        -W "$sw"
-        -H "$sh"
-        -f
-        --
-        "$@"
-    )
 }
 
 choose_main_action() {
@@ -355,540 +145,58 @@ choose_main_action() {
         esac
     fi
 
-    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
-        printf 'link\n'
-        return 0
-    fi
+    [[ -n "$CLI_ROOT_SOURCE_PATH" ]] && { printf 'link\n'; return 0; }
     if [[ -n "$CLI_PROTON_DIR" || -n "$CLI_PREFIX_DIR" || -n "$CLI_CREATE_PFX" || -n "$CLI_RUNTIME" || "$CLI_NO_RUNTIME" -eq 1 || -n "$CLI_GAMESCOPE" ]]; then
-        printf 'launch\n'
-        return 0
+        printf 'launch\n'; return 0
     fi
 
-    local opt_launch="Launch Game"
-    local opt_link="Create Links"
     local backend choice=""
-
-    backend=$(gui_dialog_backend) || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
-        return 1
-    }
+    backend=$(gui_dialog_backend) || { echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2; return 1; }
 
     if [[ "$backend" == "kdialog" ]]; then
-        choice=$(run_gui_dialog menu "SteamOS Launcher" "Select an action:" \
-            "launch" "$opt_launch" \
-            "link" "$opt_link") || return 1
+        choice=$(kdialog --title "SteamOS Launcher" --menu "Select an action:" \
+            "launch" "Launch Game" "link" "Create Links" </dev/null 2>/dev/null) || return 1
     else
-        choice=$(run_gui_dialog menu "SteamOS Launcher" "Select an action:" \
+        local -a z_env=(env)
+        [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
+        choice=$("${z_env[@]}" zenity --list --title="SteamOS Launcher" --text="Select an action:" \
+            --print-column=1 --hide-column=1 --width=460 --height=300 \
             --column="Action" --column="Description" \
-            "launch" "$opt_launch" \
-            "link" "$opt_link") || return 1
+            "launch" "Launch Game" "link" "Create Links" </dev/null 2>/dev/null) || return 1
     fi
 
     [[ -n "$choice" ]] || return 1
     printf '%s\n' "$choice"
 }
 
-run_create_links() {
-    if [[ ! -x "$LINK_GENERATOR" ]]; then
-        echo "Error: Link generator not found or not executable at '$LINK_GENERATOR'." >&2
-        exit 1
-    fi
-
-    local -a link_args=()
-    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
-        link_args+=(--root-source-path "$CLI_ROOT_SOURCE_PATH")
-    fi
-
-    DEST_PORTS_DIR="$DEST_PORTS_DIR" exec "$LINK_GENERATOR" "${link_args[@]+"${link_args[@]}"}"
+dispatch_link() {
+    [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
+    local -a args=()
+    [[ -n "$CLI_ROOT_SOURCE_PATH" ]] && args+=(--root-source-path "$CLI_ROOT_SOURCE_PATH")
+    DEST_PORTS_DIR="$DEST_PORTS_DIR" exec "$LINK_SCRIPT" "${args[@]+"${args[@]}"}"
 }
 
-choose_target_binary() {
-    local start_dir="${1:-$START_DIR}"
-    local backend bin_path=""
-
-    backend=$(gui_dialog_backend) || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
-        return 1
-    }
-
-    if [[ "$backend" == "kdialog" ]]; then
-        bin_path=$(run_gui_dialog file "Select Game Binary" "$start_dir" "*") || return 1
-    else
-        bin_path=$(run_gui_dialog file "Select Game Binary" "$start_dir/") || return 1
+dispatch_exec() {
+    [[ -x "$EXEC_SCRIPT" ]] || { echo "Error: Missing executable '$EXEC_SCRIPT'." >&2; exit 1; }
+    local -a args=(--gamescope "${CLI_GAMESCOPE:-disabled}")
+    [[ -n "$CLI_BINARY" ]] && args+=(--binary "$CLI_BINARY")
+    [[ -n "$CLI_RUNTIME" ]] && args+=(--runtime "$CLI_RUNTIME")
+    (( CLI_NO_RUNTIME == 1 )) && args+=(--no-runtime)
+    [[ -n "$CLI_PROTON_DIR" ]] && args+=(--proton "$CLI_PROTON_DIR")
+    [[ -n "$CLI_PREFIX_DIR" ]] && args+=(--prefix "$CLI_PREFIX_DIR")
+    [[ -n "$CLI_CREATE_PFX" ]] && args+=(--create-pfx "$CLI_CREATE_PFX")
+    if (( ${#EXTRA_ARGS[@]} > 0 )); then
+        args+=(-- "${EXTRA_ARGS[@]}")
     fi
 
-    [[ -n "$bin_path" ]] || return 1
-    printf '%s\n' "$bin_path"
+    STEAMOS_SESSION_CONFIG="$STEAMOS_SESSION_CONFIG" \
+    LAUNCHPAD_SETTINGS_FILE="$LAUNCHPAD_SETTINGS_FILE" \
+    START_DIR="$START_DIR" \
+    exec "$EXEC_SCRIPT" "${args[@]}"
 }
 
-is_windows_script_or_exe() {
-    local file_path="$1"
-    case "$file_path" in
-        *.exe|*.EXE|*.bat|*.BAT|*.cmd|*.CMD)
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
-resolve_steam_runtime_entrypoint() {
-    local rt_dir="$1"
-    local candidates=(
-        "$rt_dir/run-in-soldier"
-        "$rt_dir/run-in-sniper"
-        "$rt_dir/run-in-scout-on-soldier"
-        "$rt_dir/run"
-    )
-    local c
-    for c in "${candidates[@]}"; do
-        if [[ -x "$c" ]]; then
-            printf '%s\n' "$c"
-            return 0
-        fi
-    done
-
-    local f
-    for f in "$rt_dir"/run*; do
-        if [[ -f "$f" && -x "$f" ]]; then
-            printf '%s\n' "$f"
-            return 0
-        fi
-    done
-
-    return 1
-}
-
-collect_linux_runtime_candidates() {
-    local search_dirs=("$COMPAT_TOOLS_DIR" "$STEAMAPPS_COMMON_DIR")
-    local base_dir d folder_name lower_name
-
-    for base_dir in "${search_dirs[@]}"; do
-        [[ -d "$base_dir" ]] || continue
-        while IFS= read -r d; do
-            folder_name="$(basename "$d")"
-            lower_name="${folder_name,,}"
-            if [[ "$lower_name" == *steamruntime* || "$lower_name" == *steamlinuxruntime* ]]; then
-                printf '%s (%s)|%s|%s\n' "$folder_name" "$(basename "$base_dir")" "$folder_name" "$d"
-            fi
-        done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d | sort -V)
-    done
-
-    printf 'None / Direct Linux (No Runtime)|%s|\n' "$NO_RUNTIME_SENTINEL"
-}
-
-choose_linux_runtime_entry() {
-    local -a entries=()
-    mapfile -t entries < <(collect_linux_runtime_candidates)
-    [[ ${#entries[@]} -gt 0 ]] || { echo "Error: No Steam Linux Runtime directories found." >&2; return 1; }
-
-    local -a labels=()
-    local entry label
-    for entry in "${entries[@]}"; do
-        label="${entry%%|*}"
-        labels+=("$label")
-    done
-
-    local backend chosen_idx=""
-    backend=$(gui_dialog_backend) || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
-        return 1
-    }
-
-    if [[ "$backend" == "kdialog" ]]; then
-        local -a kd_args=()
-        local i
-        for i in "${!labels[@]}"; do
-            kd_args+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(run_gui_dialog menu "Select Steam Linux Runtime" \
-            "Select a Steam Runtime compatibility layer:" \
-            "${kd_args[@]}") || return 1
-    else
-        local -a z_rows=()
-        local i
-        for i in "${!labels[@]}"; do
-            z_rows+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(run_gui_dialog menu "Select Steam Linux Runtime" \
-            "Select a Steam Runtime compatibility layer:" \
-            --column="ID" --column="Runtime" \
-            "${z_rows[@]}") || return 1
-    fi
-
-    [[ -n "$chosen_idx" ]] || return 1
-    printf '%s\n' "${entries[$chosen_idx]}"
-}
-
-collect_proton_candidates() {
-    local search_dirs=("$COMPAT_TOOLS_DIR" "$STEAMAPPS_COMMON_DIR")
-    local base_dir d folder_name lower_name
-
-    for base_dir in "${search_dirs[@]}"; do
-        [[ -d "$base_dir" ]] || continue
-        while IFS= read -r d; do
-            folder_name="$(basename "$d")"
-            lower_name="${folder_name,,}"
-            if [[ "$lower_name" == *proton* ]]; then
-                printf '%s (%s)|%s|%s\n' "$folder_name" "$(basename "$base_dir")" "$folder_name" "$d"
-            fi
-        done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d | sort -V)
-    done
-}
-
-choose_proton_entry() {
-    local -a entries=()
-    mapfile -t entries < <(collect_proton_candidates)
-    [[ ${#entries[@]} -gt 0 ]] || {
-        notify_message "error" "No Proton Found" "No directories with 'Proton' in their name were found in:\n$COMPAT_TOOLS_DIR\n$STEAMAPPS_COMMON_DIR"
-        return 1
-    }
-
-    local -a labels=()
-    local entry label
-    for entry in "${entries[@]}"; do
-        label="${entry%%|*}"
-        labels+=("$label")
-    done
-
-    local backend chosen_idx=""
-    backend=$(gui_dialog_backend) || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
-        return 1
-    }
-
-    if [[ "$backend" == "kdialog" ]]; then
-        local -a kd_args=()
-        local i
-        for i in "${!labels[@]}"; do
-            kd_args+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(run_gui_dialog menu "Select Proton" \
-            "Select a Proton compatibility tool:" \
-            "${kd_args[@]}") || return 1
-    else
-        local -a z_rows=()
-        local i
-        for i in "${!labels[@]}"; do
-            z_rows+=("$i" "${labels[$i]}")
-        done
-        chosen_idx=$(run_gui_dialog menu "Select Proton" \
-            "Select a Proton compatibility tool:" \
-            --column="ID" --column="Proton" \
-            "${z_rows[@]}") || return 1
-    fi
-
-    [[ -n "$chosen_idx" ]] || return 1
-    printf '%s\n' "${entries[$chosen_idx]}"
-}
-
-is_linux_binary() {
-    local file_path="$1"
-    [[ -f "$file_path" && -s "$file_path" ]] || return 1
-
-    local magic first_two
-    magic=$(LC_ALL=C dd if="$file_path" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
-    [[ "$magic" == "7f454c46" ]] && return 0
-
-    first_two=$(LC_ALL=C dd if="$file_path" bs=1 count=2 2>/dev/null)
-    [[ "$first_two" == "#!" ]] && return 0
-
-    return 1
-}
-
-verify_linux_execution_capability() {
-    local exec_path="$1"
-    local runtime_path="$2"
-    local runtime_disabled="$3"
-
-    if ! is_linux_binary "$exec_path"; then
-        notify_message "error" "Invalid Linux Binary" "'$exec_path' is not a valid Linux ELF binary or script."
-        return 1
-    fi
-
-    if [[ ! -x "$exec_path" ]]; then
-        chmod +x "$exec_path" 2>/dev/null || {
-            notify_message "error" "Permission Error" "Cannot set executable permission on '$exec_path'."
-            return 1
-        }
-    fi
-
-    if [[ "$runtime_disabled" != "true" && -n "$runtime_path" && ! -x "$runtime_path" ]]; then
-        notify_message "error" "Runtime Unavailable" "Selected runtime is missing or not executable:\n$runtime_path"
-        return 1
-    fi
-
-    return 0
-}
-
-run_linux_flow() {
-    local exec_path="$1"
-    local exec_dir
-    exec_dir="$(dirname "$exec_path")"
-
-    local SELECTED_RUNTIME=""
-    local STEAM_RUNTIME_DISABLED="false"
-
-    if (( CLI_NO_RUNTIME == 1 )); then
-        STEAM_RUNTIME_DISABLED="true"
-        SELECTED_RUNTIME=""
-    elif [[ -n "$CLI_RUNTIME" ]]; then
-        [[ -x "$CLI_RUNTIME" ]] || { echo "Runtime not executable: '$CLI_RUNTIME'" >&2; exit 1; }
-        SELECTED_RUNTIME="$(realpath "$CLI_RUNTIME")"
-        STEAM_RUNTIME_DISABLED="false"
-    else
-        local selected_entry chosen_folder_name chosen_full_path
-        selected_entry=$(choose_linux_runtime_entry) || exit 0
-        chosen_folder_name=$(printf '%s\n' "$selected_entry" | cut -d'|' -f2)
-        chosen_full_path=$(printf '%s\n' "$selected_entry" | cut -d'|' -f3)
-
-        if [[ "$chosen_folder_name" == "$NO_RUNTIME_SENTINEL" ]]; then
-            STEAM_RUNTIME_DISABLED="true"
-            SELECTED_RUNTIME=""
-        else
-            SELECTED_RUNTIME=$(resolve_steam_runtime_entrypoint "$chosen_full_path") || {
-                notify_message "error" "Runtime Entrypoint Missing" "Could not find an executable runtime script inside:\n$chosen_full_path"
-                exit 1
-            }
-            STEAM_RUNTIME_DISABLED="false"
-        fi
-    fi
-
-    local gamescope_mode="${CLI_GAMESCOPE:-disabled}"
-
-    verify_linux_execution_capability "$exec_path" "$SELECTED_RUNTIME" "$STEAM_RUNTIME_DISABLED" || exit 1
-
-    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
-        export DXVK_HDR="${DXVK_HDR:-1}"
-        export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
-        export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
-    fi
-
-    local target_cmd=()
-    if [[ "$STEAM_RUNTIME_DISABLED" == "true" || -z "$SELECTED_RUNTIME" ]]; then
-        target_cmd=("$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
-    else
-        target_cmd=("$SELECTED_RUNTIME" "$exec_path" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
-    fi
-
-    local final_cmd=()
-    build_gamescope_cmd final_cmd "$gamescope_mode" "${target_cmd[@]}"
-
-    cd -- "$exec_dir"
-    exec "${final_cmd[@]}"
-}
-
-list_dirs() {
-    [[ -d "$1" ]] && find "$1" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V
-}
-
-pick_prefix_menu() {
-    local base_dir="$1"
-    shift
-    local -a existing=("$@")
-    local create_label="Create New Prefix..."
-    local backend
-
-    backend=$(gui_dialog_backend) || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
-        exit 1
-    }
-
-    if [[ "$backend" == "kdialog" ]]; then
-        local -a args=()
-        local item
-        for item in "${existing[@]}"; do
-            args+=("$item" "$item")
-        done
-        args+=("$CREATE_PFX_SENTINEL" "$create_label")
-        local sel
-        sel=$(run_gui_dialog menu "Select Prefix" "Select Prefix:" "${args[@]}")
-        [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
-        printf '%s\n' "$sel"
-    else
-        local -a rows=("${existing[@]}")
-        rows+=("$create_label")
-        local sel
-        sel=$(run_gui_dialog menu "Select Prefix" "Select Prefix:" \
-            --column="Name" "${rows[@]}")
-        [[ -n "$sel" ]] || { echo "Cancelled." >&2; exit 1; }
-        if [[ "$sel" == "$create_label" ]]; then
-            printf '%s\n' "$CREATE_PFX_SENTINEL"
-        else
-            printf '%s\n' "$sel"
-        fi
-    fi
-}
-
-prompt_new_prefix_name() {
-    local base_dir="$1"
-    local new_name=""
-
-    new_name=$(run_gui_dialog input "Create New Prefix" "Enter new prefix name under:\n$base_dir" "") || {
-        echo "Error: GUI dialog backend (kdialog or zenity) is required or cancelled." >&2
-        exit 1
-    }
-
-    new_name="${new_name#"${new_name%%[![:space:]]*}"}"
-    new_name="${new_name%"${new_name##*[![:space:]]}"}"
-    [[ -n "$new_name" ]] || { echo "Prefix creation cancelled or empty name." >&2; exit 1; }
-    [[ "$new_name" != *"/"* ]] || { echo "Prefix name cannot contain '/': '$new_name'" >&2; exit 1; }
-
-    printf '%s\n' "$new_name"
-}
-
-run_proton_flow() {
-    local target_path="$1"
-
-    local TARGET
-    TARGET=$(realpath "$target_path")
-    local TARGET_DIR TARGET_BASE
-    TARGET_DIR=$(dirname "$TARGET")
-    TARGET_BASE=$(basename "$TARGET")
-
-    local PROTON_DIR=""
-    if [[ -n "$CLI_PROTON_DIR" ]]; then
-        [[ -d "$CLI_PROTON_DIR" ]] || { echo "Invalid Proton directory: '$CLI_PROTON_DIR'" >&2; exit 1; }
-        PROTON_DIR=$(realpath "$CLI_PROTON_DIR")
-    else
-        local selected_entry chosen_folder_name
-        selected_entry=$(choose_proton_entry) || exit 0
-        chosen_folder_name=$(printf '%s\n' "$selected_entry" | cut -d'|' -f2)
-        if [[ "${chosen_folder_name,,}" != *proton* ]]; then
-            notify_message "error" "Invalid Proton Selection" "Selected folder '$chosen_folder_name' does not have 'Proton' in its name."
-            exit 1
-        fi
-        PROTON_DIR=$(printf '%s\n' "$selected_entry" | cut -d'|' -f3)
-        PROTON_DIR=$(realpath "$PROTON_DIR")
-    fi
-
-    local PROTON_RUNNER="$PROTON_DIR/proton"
-    [[ -x "$PROTON_RUNNER" ]] || { echo "Missing proton runner: $PROTON_RUNNER" >&2; exit 1; }
-
-    mkdir -p "$PREFIXES_BASE_DIR"
-    local PREFIX_DIR=""
-    if [[ -n "$CLI_CREATE_PFX" ]]; then
-        mkdir -p "$CLI_CREATE_PFX"
-        PREFIX_DIR=$(realpath "$CLI_CREATE_PFX")
-    elif [[ -n "$CLI_PREFIX_DIR" ]]; then
-        mkdir -p "$CLI_PREFIX_DIR"
-        PREFIX_DIR=$(realpath "$CLI_PREFIX_DIR")
-    else
-        mapfile -t PREFIXES < <(list_dirs "$PREFIXES_BASE_DIR")
-        local PREFIX_CHOICE
-        PREFIX_CHOICE=$(pick_prefix_menu "$PREFIXES_BASE_DIR" "${PREFIXES[@]+"${PREFIXES[@]}"}")
-        if [[ "$PREFIX_CHOICE" == "$CREATE_PFX_SENTINEL" ]]; then
-            local NEW_PFX_NAME
-            NEW_PFX_NAME=$(prompt_new_prefix_name "$PREFIXES_BASE_DIR")
-            mkdir -p "$PREFIXES_BASE_DIR/$NEW_PFX_NAME"
-            PREFIX_DIR=$(realpath "$PREFIXES_BASE_DIR/$NEW_PFX_NAME")
-        else
-            PREFIX_DIR=$(realpath "$PREFIXES_BASE_DIR/$PREFIX_CHOICE")
-        fi
-    fi
-
-    local gamescope_mode="${CLI_GAMESCOPE:-disabled}"
-
-    if [[ "${ENABLE_HDR:-0}" == "1" ]]; then
-        export DXVK_HDR="${DXVK_HDR:-1}"
-        export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
-        export ENABLE_HDR_WSI="${ENABLE_HDR_WSI:-1}"
-    fi
-
-    export STEAM_COMPAT_DATA_PATH="$PREFIX_DIR"
-    export STEAM_COMPAT_CLIENT_INSTALL_PATH="$STEAM_ROOT_DIR"
-
-    local WINESERVER_BIN="$PROTON_DIR/files/bin/wineserver"
-    local COMPAT_PREFIX_DIR="$STEAM_COMPAT_DATA_PATH/pfx"
-    local LAUNCH_PID=""
-    local CLEANED_UP=0
-
-    cleanup() {
-        if [[ "${CLEANED_UP:-0}" -eq 1 ]]; then
-            return 0
-        fi
-        CLEANED_UP=1
-
-        if [[ -n "${TARGET_BASE:-}" ]]; then
-            pkill -KILL -u "$(id -u)" -f -i "$TARGET_BASE" >/dev/null 2>&1 || true
-        fi
-
-        if [[ -x "$WINESERVER_BIN" ]]; then
-            WINEPREFIX="$COMPAT_PREFIX_DIR" "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
-        fi
-
-        pkill -KILL -u "$(id -u)" -x "winedevice.exe" >/dev/null 2>&1 || true
-        pkill -KILL -u "$(id -u)" -x "winedevice" >/dev/null 2>&1 || true
-        pkill -KILL -u "$(id -u)" -f "$COMPAT_PREFIX_DIR" >/dev/null 2>&1 || true
-
-        if [[ -n "$LAUNCH_PID" ]]; then
-            kill -KILL -- "-$LAUNCH_PID" >/dev/null 2>&1 || true
-            kill -KILL "$LAUNCH_PID" >/dev/null 2>&1 || true
-            wait "$LAUNCH_PID" 2>/dev/null || true
-        fi
-    }
-    trap cleanup EXIT INT TERM
-
-    cd "$TARGET_DIR"
-
-    local proton_cmd=()
-    case "$TARGET" in
-        *.bat|*.BAT|*.cmd|*.CMD) proton_cmd=("$PROTON_RUNNER" run cmd.exe /c "$TARGET" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}") ;;
-        *.exe|*.EXE) proton_cmd=("$PROTON_RUNNER" run "$TARGET" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}") ;;
-    esac
-
-    local final_cmd=()
-    build_gamescope_cmd final_cmd "$gamescope_mode" "${proton_cmd[@]}"
-
-    local EXIT_CODE=0
-    set +e
-    setsid "${final_cmd[@]}" &
-    LAUNCH_PID=$!
-    wait "$LAUNCH_PID"
-    EXIT_CODE=$?
-    set -e
-
-    exit "$EXIT_CODE"
-}
-
-run_launch_game() {
-    load_settings
-
-    local raw_bin=""
-    if [[ -n "$CLI_BINARY" ]]; then
-        raw_bin="$CLI_BINARY"
-    else
-        raw_bin=$(choose_target_binary "$START_DIR") || exit 0
-    fi
-
-    [[ -f "$raw_bin" ]] || { echo "Invalid or cancelled binary: '${raw_bin:-}'" >&2; exit 1; }
-    local exec_path
-    exec_path="$(realpath "$raw_bin")"
-
-    if is_windows_script_or_exe "$exec_path"; then
-        run_proton_flow "$exec_path"
-    else
-        run_linux_flow "$exec_path"
-    fi
-}
-
-main() {
-    local action
-    action=$(choose_main_action) || exit 0
-
-    case "$action" in
-        link)
-            run_create_links
-            ;;
-        launch)
-            run_launch_game
-            ;;
-        *)
-            echo "Error: Unsupported action '$action'." >&2
-            exit 1
-            ;;
-    esac
-}
-
-main "$@"
+case "$(choose_main_action || exit 0)" in
+    link)   dispatch_link ;;
+    launch) dispatch_exec ;;
+    *)      exit 1 ;;
+esac
