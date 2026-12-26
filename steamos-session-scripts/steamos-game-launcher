@@ -12,47 +12,32 @@ START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
 DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
 
 CLI_ACTION=""
-CLI_ROOT_SOURCE_PATH=""
-CLI_BINARY=""
-CLI_RUNTIME=""
-CLI_NO_RUNTIME=0
-CLI_PROTON_DIR=""
-CLI_PREFIX_DIR=""
-CLI_CREATE_PFX=""
-CLI_GAMESCOPE=""
-EXTRA_ARGS=()
-
-normalize_gamescope_mode() {
-    local raw="${1:-}"
-    case "${raw,,}" in
-        enabled|enable|on|true|1|yes) printf 'enabled\n'; return 0 ;;
-        disabled|disable|off|false|0|no|none) printf 'disabled\n'; return 0 ;;
-        *) return 1 ;;
-    esac
-}
+FORWARD_ARGS=()
 
 show_help() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
 
-Unified SteamOS launcher dispatcher.
+Thin dispatcher for SteamOS game launching and linking scripts.
 
 General Options:
-  --action <launch|link>        Skip initial dialog and run 'launch' or 'link'
-  -h, --help                    Show this help message and exit
+  --action <launch|link|link-script>   Select target script without initial prompt
+  -h, --help                           Show this help message and exit
 
-Create Links Options:
-  --root-source-path <dir>      Source root directory for link creation
+Forwarded to steamos-game-link-generator:
+  --root-source-path <dir>             Global link source root
+  --link-script-dir <dir>              Local Game/ + Config/ root folder
+  --link-type <linux|proton>           Local link script style
 
-Launch Game Options:
-  -b, --binary <path>           Full path to target binary/script or .exe/.bat/.cmd
-  -r, --runtime <path>          Full path to Steam Linux Runtime entrypoint script
-      --no-runtime              Run Linux binary directly without a Steam Runtime
-  -p, --proton <dir>            Full path to Proton version root directory
-  -d, --prefix <dir>            Full path to existing Proton prefix root directory
-      --create-pfx <dir>        Full path for a new Proton prefix root directory
-      --gamescope <mode>        Gamescope mode: enabled or disabled (default: disabled)
-      --no-gamescope            Shortcut for --gamescope disabled
+Forwarded to steamos-game-exec:
+  -b, --binary <path>                  Target binary/script or .exe/.bat/.cmd
+  -r, --runtime <path>                 Steam Linux Runtime entrypoint
+      --no-runtime                     Run Linux binary directly
+  -p, --proton <dir>                   Proton version directory
+  -d, --prefix <dir>                   Existing Proton prefix directory
+      --create-pfx <dir>               New Proton prefix directory
+      --gamescope <mode>               Gamescope mode: enabled or disabled
+      --no-gamescope                   Shortcut for --gamescope disabled
 EOF
 }
 
@@ -64,60 +49,10 @@ while [[ $# -gt 0 ]]; do
         --action=*)
             CLI_ACTION="${1#*=}"; [[ -n "$CLI_ACTION" ]] || { echo "Error: --action requires a non-empty value." >&2; exit 1; }
             shift ;;
-        --root-source-path)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
-            CLI_ROOT_SOURCE_PATH="$2"; shift 2 ;;
-        --root-source-path=*)
-            CLI_ROOT_SOURCE_PATH="${1#*=}"; [[ -n "$CLI_ROOT_SOURCE_PATH" ]] || { echo "Error: --root-source-path requires a directory path." >&2; exit 1; }
-            shift ;;
-        -b|--binary)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
-            CLI_BINARY="$2"; shift 2 ;;
-        --binary=*)
-            CLI_BINARY="${1#*=}"; [[ -n "$CLI_BINARY" ]] || { echo "Error: --binary requires a non-empty path." >&2; exit 1; }
-            shift ;;
-        -r|--runtime)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
-            CLI_RUNTIME="$2"; shift 2 ;;
-        --runtime=*)
-            CLI_RUNTIME="${1#*=}"; [[ -n "$CLI_RUNTIME" ]] || { echo "Error: --runtime requires a non-empty path." >&2; exit 1; }
-            shift ;;
-        --no-runtime)
-            CLI_NO_RUNTIME=1; shift ;;
-        -p|--proton)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_PROTON_DIR="$2"; shift 2 ;;
-        --proton=*)
-            CLI_PROTON_DIR="${1#*=}"; [[ -n "$CLI_PROTON_DIR" ]] || { echo "Error: --proton requires a non-empty path." >&2; exit 1; }
-            shift ;;
-        -d|--prefix)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_PREFIX_DIR="$2"; shift 2 ;;
-        --prefix=*)
-            CLI_PREFIX_DIR="${1#*=}"; [[ -n "$CLI_PREFIX_DIR" ]] || { echo "Error: --prefix requires a non-empty path." >&2; exit 1; }
-            shift ;;
-        --create-pfx)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory argument." >&2; exit 1; }
-            CLI_CREATE_PFX="$2"; shift 2 ;;
-        --create-pfx=*)
-            CLI_CREATE_PFX="${1#*=}"; [[ -n "$CLI_CREATE_PFX" ]] || { echo "Error: --create-pfx requires a non-empty path." >&2; exit 1; }
-            shift ;;
-        --gamescope)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires 'enabled' or 'disabled'." >&2; exit 1; }
-            CLI_GAMESCOPE=$(normalize_gamescope_mode "$2") || { echo "Error: Invalid --gamescope value '$2'." >&2; exit 1; }
-            shift 2 ;;
-        --gamescope=*)
-            raw_gs="${1#*=}"
-            CLI_GAMESCOPE=$(normalize_gamescope_mode "$raw_gs") || { echo "Error: Invalid --gamescope value '$raw_gs'." >&2; exit 1; }
-            shift ;;
-        --no-gamescope)
-            CLI_GAMESCOPE="disabled"; shift ;;
         -h|--help)
             show_help; exit 0 ;;
-        --)
-            shift; EXTRA_ARGS+=("$@"); break ;;
         *)
-            EXTRA_ARGS+=("$1"); shift ;;
+            FORWARD_ARGS+=("$1"); shift ;;
     esac
 done
 
@@ -130,73 +65,59 @@ has_gui() {
     [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || is_gamescope_session_running
 }
 
-gui_dialog_backend() {
-    if has_gui && command -v kdialog >/dev/null 2>&1; then printf 'kdialog\n'; return 0; fi
-    if has_gui && command -v zenity >/dev/null 2>&1; then printf 'zenity\n'; return 0; fi
+choose_main_action() {
+    if [[ -n "$CLI_ACTION" ]]; then
+        printf '%s\n' "$CLI_ACTION"
+        return 0
+    fi
+
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "SteamOS Launcher" --menu "Select an action:" \
+            "launch" "Launch Game" \
+            "link" "Create Links" \
+            "link-script" "Create Link Script" </dev/null 2>/dev/null
+        return 0
+    fi
+
+    if has_gui && command -v zenity >/dev/null 2>&1; then
+        local -a z_env=(env)
+        [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
+        "${z_env[@]}" zenity --list --title="SteamOS Launcher" --text="Select an action:" \
+            --print-column=1 --hide-column=1 --width=460 --height=320 \
+            --column="Action" --column="Description" \
+            "launch" "Launch Game" \
+            "link" "Create Links" \
+            "link-script" "Create Link Script" </dev/null 2>/dev/null
+        return 0
+    fi
+
+    echo "Error: GUI dialog backend (kdialog or zenity) is required or pass --action." >&2
     return 1
 }
 
-choose_main_action() {
-    if [[ -n "$CLI_ACTION" ]]; then
-        case "$CLI_ACTION" in
-            launch|Launch|launch_game|Launch\ Game) printf 'launch\n'; return 0 ;;
-            link|Link|create_links|Create\ Links) printf 'link\n'; return 0 ;;
-            *) echo "Error: Unknown --action '$CLI_ACTION'." >&2; return 1 ;;
-        esac
-    fi
+ACTION="$(choose_main_action || exit 0)"
+[[ -n "$ACTION" ]] || exit 0
 
-    [[ -n "$CLI_ROOT_SOURCE_PATH" ]] && { printf 'link\n'; return 0; }
-    if [[ -n "$CLI_PROTON_DIR" || -n "$CLI_PREFIX_DIR" || -n "$CLI_CREATE_PFX" || -n "$CLI_RUNTIME" || "$CLI_NO_RUNTIME" -eq 1 || -n "$CLI_GAMESCOPE" ]]; then
-        printf 'launch\n'; return 0
-    fi
-
-    local backend choice=""
-    backend=$(gui_dialog_backend) || { echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2; return 1; }
-
-    if [[ "$backend" == "kdialog" ]]; then
-        choice=$(kdialog --title "SteamOS Launcher" --menu "Select an action:" \
-            "launch" "Launch Game" "link" "Create Links" </dev/null 2>/dev/null) || return 1
-    else
-        local -a z_env=(env)
-        [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
-        choice=$("${z_env[@]}" zenity --list --title="SteamOS Launcher" --text="Select an action:" \
-            --print-column=1 --hide-column=1 --width=460 --height=300 \
-            --column="Action" --column="Description" \
-            "launch" "Launch Game" "link" "Create Links" </dev/null 2>/dev/null) || return 1
-    fi
-
-    [[ -n "$choice" ]] || return 1
-    printf '%s\n' "$choice"
-}
-
-dispatch_link() {
-    [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
-    local -a args=()
-    [[ -n "$CLI_ROOT_SOURCE_PATH" ]] && args+=(--root-source-path "$CLI_ROOT_SOURCE_PATH")
-    DEST_PORTS_DIR="$DEST_PORTS_DIR" exec "$LINK_SCRIPT" "${args[@]+"${args[@]}"}"
-}
-
-dispatch_exec() {
-    [[ -x "$EXEC_SCRIPT" ]] || { echo "Error: Missing executable '$EXEC_SCRIPT'." >&2; exit 1; }
-    local -a args=(--gamescope "${CLI_GAMESCOPE:-disabled}")
-    [[ -n "$CLI_BINARY" ]] && args+=(--binary "$CLI_BINARY")
-    [[ -n "$CLI_RUNTIME" ]] && args+=(--runtime "$CLI_RUNTIME")
-    (( CLI_NO_RUNTIME == 1 )) && args+=(--no-runtime)
-    [[ -n "$CLI_PROTON_DIR" ]] && args+=(--proton "$CLI_PROTON_DIR")
-    [[ -n "$CLI_PREFIX_DIR" ]] && args+=(--prefix "$CLI_PREFIX_DIR")
-    [[ -n "$CLI_CREATE_PFX" ]] && args+=(--create-pfx "$CLI_CREATE_PFX")
-    if (( ${#EXTRA_ARGS[@]} > 0 )); then
-        args+=(-- "${EXTRA_ARGS[@]}")
-    fi
-
-    STEAMOS_SESSION_CONFIG="$STEAMOS_SESSION_CONFIG" \
-    LAUNCHPAD_SETTINGS_FILE="$LAUNCHPAD_SETTINGS_FILE" \
-    START_DIR="$START_DIR" \
-    exec "$EXEC_SCRIPT" "${args[@]}"
-}
-
-case "$(choose_main_action || exit 0)" in
-    link)   dispatch_link ;;
-    launch) dispatch_exec ;;
-    *)      exit 1 ;;
+case "${ACTION,,}" in
+    launch|launch_game|"launch game")
+        [[ -x "$EXEC_SCRIPT" ]] || { echo "Error: Missing executable '$EXEC_SCRIPT'." >&2; exit 1; }
+        STEAMOS_SESSION_CONFIG="$STEAMOS_SESSION_CONFIG" \
+        LAUNCHPAD_SETTINGS_FILE="$LAUNCHPAD_SETTINGS_FILE" \
+        START_DIR="$START_DIR" \
+        exec "$EXEC_SCRIPT" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+        ;;
+    link|create_links|"create links")
+        [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
+        DEST_PORTS_DIR="$DEST_PORTS_DIR" \
+        exec "$LINK_SCRIPT" --mode link "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+        ;;
+    link-script|link_script|create-link-script|create_link_script|"create link script")
+        [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
+        DEST_PORTS_DIR="$DEST_PORTS_DIR" \
+        exec "$LINK_SCRIPT" --mode link-script "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+        ;;
+    *)
+        echo "Error: Unknown action '$ACTION'." >&2
+        exit 1
+        ;;
 esac
