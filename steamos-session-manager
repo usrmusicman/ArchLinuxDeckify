@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASEDIR="/opt/steamos-session"
+BASEDIR="${BASEDIR:-/opt/steamos-session}"
 SCRIPTS_DIR="${BASEDIR}/steamos-session-scripts"
 
 SESSION_LAUNCHER="${SCRIPTS_DIR}/steamos-session-launcher"

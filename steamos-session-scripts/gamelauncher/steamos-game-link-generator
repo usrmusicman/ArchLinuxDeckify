@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+BASEDIR="${BASEDIR:-/opt/steamos-session}"
 DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
 MODE=""
 CLI_ROOT_SOURCE_PATH=""
@@ -20,6 +21,7 @@ show_help() {
 Usage: $(basename "$0") [OPTIONS]
 
 Global link manager and local GameLinker script generator.
+Default BASEDIR: /opt/steamos-session
 
 Options:
   --mode <link|link-script>     Operation mode

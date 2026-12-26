@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPTS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+BASEDIR="${BASEDIR:-/opt/steamos-session}"
+SCRIPTS_DIR="${BASEDIR}/steamos-session-scripts"
 GAMELAUNCHER_DIR="${SCRIPTS_DIR}/gamelauncher"
 LINK_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-link-generator"
 EXEC_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-exec"
@@ -19,6 +20,7 @@ show_help() {
 Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
 
 Thin dispatcher for SteamOS game launching and linking scripts.
+Default BASEDIR: /opt/steamos-session
 
 General Options:
   --action <launch|link|link-script>   Select target script without initial prompt
@@ -101,6 +103,7 @@ ACTION="$(choose_main_action || exit 0)"
 case "${ACTION,,}" in
     launch|launch_game|"launch game")
         [[ -x "$EXEC_SCRIPT" ]] || { echo "Error: Missing executable '$EXEC_SCRIPT'." >&2; exit 1; }
+        BASEDIR="$BASEDIR" \
         STEAMOS_SESSION_CONFIG="$STEAMOS_SESSION_CONFIG" \
         LAUNCHPAD_SETTINGS_FILE="$LAUNCHPAD_SETTINGS_FILE" \
         START_DIR="$START_DIR" \
@@ -108,11 +111,13 @@ case "${ACTION,,}" in
         ;;
     link|create_links|"create links")
         [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
+        BASEDIR="$BASEDIR" \
         DEST_PORTS_DIR="$DEST_PORTS_DIR" \
         exec "$LINK_SCRIPT" --mode link "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
         ;;
     link-script|link_script|create-link-script|create_link_script|"create link script")
         [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
+        BASEDIR="$BASEDIR" \
         DEST_PORTS_DIR="$DEST_PORTS_DIR" \
         exec "$LINK_SCRIPT" --mode link-script "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
         ;;
