@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASEDIR="/opt/steamos-session"
+SCRIPT_PATH="$(readlink -f "$0")"
+
+if [[ -z "${TERM:-}" || "$TERM" == "unknown" ]]; then
+    export TERM=linux
+fi
+
+REAL_USER="${SUDO_USER:-$USER}"
+REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+REAL_HOME="${REAL_HOME:-/home/$REAL_USER}"
+
+CYN='\033[0;36m'
+NC='\033[0m'
+
+launch_in_terminal() {
+    local cmd="$1"
+    local title="${2:-SteamOS Session Action}"
+
+    local tmp_script
+    tmp_script=$(mktemp /tmp/session_toggle_XXXXXX.sh)
+    chmod +x "$tmp_script"
+
+    cat << EOF > "$tmp_script"
+#!/usr/bin/env bash
+echo -e "${CYN}============================================================${NC}"
+echo -e "${CYN} SteamOS Session Manager: $title ${NC}"
+echo -e "${CYN}============================================================${NC}\n"
+$cmd
+echo ""
+read -p "Press [Enter] to close this window..."
+EOF
+
+    if command -v xdg-terminal-exec &>/dev/null; then
+        xdg-terminal-exec "$tmp_script"
+    elif command -v ptyxis &>/dev/null; then
+        ptyxis -- "$tmp_script"
+    elif command -v konsole &>/dev/null; then
+        konsole -e "$tmp_script"
+    elif command -v gnome-terminal &>/dev/null; then
+        gnome-terminal -- "$tmp_script"
+    elif command -v xfce4-terminal &>/dev/null; then
+        xfce4-terminal -e "$tmp_script"
+    elif command -v alacritty &>/dev/null; then
+        alacritty -e "$tmp_script"
+    elif command -v kitty &>/dev/null; then
+        kitty "$tmp_script"
+    elif command -v xterm &>/dev/null; then
+        xterm -e "$tmp_script"
+    else
+        bash "$tmp_script"
+    fi
+
+    ( sleep 5 && rm -f "$tmp_script" ) &
+}
+
+gui_menu() {
+    local title="$1"
+    local prompt="$2"
+    shift 2
+
+    if command -v kdialog &>/dev/null; then
+        kdialog --title "$title" --menu "$prompt" "$@" 2>/dev/null
+    elif command -v zenity &>/dev/null; then
+        local zen_args=()
+        while [[ $# -gt 0 ]]; do
+            zen_args+=("$1" "$2")
+            shift 2
+        done
+        zenity --list --title="$title" --text="$prompt" --column="ID" --column="Option" --hide-column=1 "${zen_args[@]}" 2>/dev/null
+    else
+        echo -e "\n=== $title ==="
+        echo -e "$prompt\n"
+        local options=()
+        local tags=()
+        local i=1
+        while [[ $# -gt 0 ]]; do
+            tags+=("$1")
+            options+=("$2")
+            echo "$i) $2"
+            shift 2
+            ((i++))
+        done
+        echo ""
+        read -rp "Select choice [1-${#options[@]}]: " choice
+        if [[ "$choice" -ge 1 && "$choice" -le "${#options[@]}" ]]; then
+            echo "${tags[$((choice-1))]}"
+        fi
+    fi
+}
+
+do_gamepadui() {
+    cp "${BASEDIR}/config/bash/.bash_profile.gamepadui" "${REAL_HOME}/.bash_profile"
+    chown "${REAL_USER}:${REAL_USER}" "${REAL_HOME}/.bash_profile" 2>/dev/null || true
+
+    if [[ -x "/usr/bin/plasmalogin" ]]; then
+        sudo systemctl mask plasmalogin.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/gdm" ]]; then
+        sudo systemctl mask gdm.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/lightdm" ]]; then
+        sudo systemctl mask lightdm.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/sddm" ]]; then
+        sudo systemctl mask sddm.service
+        sudo systemctl unmask getty@tty1.service
+        systemctl reboot
+    else
+        echo "Display session manager not supported" >&2
+        exit 1
+    fi
+}
+
+do_normal() {
+    cp "${BASEDIR}/config/bash/.bash_profile.normal" "${REAL_HOME}/.bash_profile"
+    chown "${REAL_USER}:${REAL_USER}" "${REAL_HOME}/.bash_profile" 2>/dev/null || true
+
+    if [[ -x "/usr/bin/plasmalogin" ]]; then
+        sudo systemctl unmask plasmalogin.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/gdm" ]]; then
+        sudo systemctl unmask gdm.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/lightdm" ]]; then
+        sudo systemctl unmask lightdm.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    elif [[ -x "/usr/bin/sddm" ]]; then
+        sudo systemctl unmask sddm.service
+        sudo systemctl mask getty@tty1.service
+        systemctl reboot
+    else
+        echo "Display session manager not supported" >&2
+        exit 1
+    fi
+}
+
+show_help() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Toggle between SteamOS GamepadUI and Normal desktop sessions.
+
+Options:
+  --gamepadui    Configure and switch to GamepadUI session (reboots)
+  --normal       Configure and switch to Normal desktop session (reboots)
+  -h, --help     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --gamepadui)
+            do_gamepadui
+            exit 0
+            ;;
+        --normal)
+            do_normal
+            exit 0
+            ;;
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+SESSION_CHOICE=$(gui_menu "Toggle Sessions" "Select session configuration:" \
+    "gamepadui"  "Configure GamepadUI" \
+    "normal"     "Configure Normal Session" \
+    "back"       "Back") || exit 0
+
+case "$SESSION_CHOICE" in
+    gamepadui) launch_in_terminal "sudo '$SCRIPT_PATH' --gamepadui" "Configure GamepadUI Session" ;;
+    normal)    launch_in_terminal "sudo '$SCRIPT_PATH' --normal" "Configure Normal Session" ;;
+    back|"")   exit 0 ;;
+esac

@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
+CLI_ROOT_SOURCE_PATH=""
+
+show_help() {
+    cat <<EOF
+Usage: $(basename "$0") [--root-source-path <dir>] [-h|--help]
+
+Generates symlinks and runs GameLinker scripts for PC ports under:
+  $DEST_PORTS_DIR
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --root-source-path)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
+            CLI_ROOT_SOURCE_PATH="$2"
+            shift 2
+            ;;
+        --root-source-path=*)
+            CLI_ROOT_SOURCE_PATH="${1#*=}"
+            [[ -n "$CLI_ROOT_SOURCE_PATH" ]] || { echo "Error: --root-source-path requires a directory path." >&2; exit 1; }
+            shift
+            ;;
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option '$1'." >&2
+            exit 1
+            ;;
+    esac
+done
+
+is_gamescope_session_running() {
+    if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]]; then
+        return 0
+    fi
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+has_gui() {
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || is_gamescope_session_running
+}
+
+gui_dialog_backend() {
+    if has_gui && command -v kdialog >/dev/null 2>&1; then
+        printf 'kdialog\n'
+        return 0
+    fi
+    if has_gui && command -v zenity >/dev/null 2>&1; then
+        printf 'zenity\n'
+        return 0
+    fi
+    return 1
+}
+
+select_source_dir() {
+    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
+        printf '%s\n' "$CLI_ROOT_SOURCE_PATH"
+        return 0
+    fi
+
+    local backend chosen=""
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
+        chosen=$(kdialog --getexistingdirectory "/" "Select Source Root Folder" </dev/null 2>/dev/null) || return 1
+    else
+        local -a z_env=(env)
+        if [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]]; then
+            z_env+=(GDK_BACKEND=x11)
+        fi
+        chosen=$("${z_env[@]}" zenity --file-selection --directory --filename="/" --title="Select Source Root Folder" </dev/null 2>/dev/null) || return 1
+    fi
+
+    if [[ -n "$chosen" ]]; then
+        printf '%s\n' "$chosen"
+        return 0
+    fi
+
+    echo "Error: No folder selected in GUI dialog." >&2
+    return 1
+}
+
+run_create_links() {
+    local selected_src
+    selected_src=$(select_source_dir) || exit 1
+
+    if [[ ! -d "$selected_src" ]]; then
+        echo "Error: Selected source path '$selected_src' is not a valid directory." >&2
+        exit 1
+    fi
+
+    local src_dir
+    src_dir=$(realpath "$selected_src")
+
+    cd "$src_dir" || {
+        echo "Error: Failed to cd into source root directory '$src_dir'." >&2
+        exit 1
+    }
+
+    mkdir -p "$DEST_PORTS_DIR"
+    local dest_real
+    dest_real=$(realpath "$DEST_PORTS_DIR")
+
+    case "$dest_real/" in
+        "$src_dir/"*)
+            echo "Error: Destination '$dest_real' is inside source '$src_dir'. Aborting to avoid infinite nesting." >&2
+            exit 1
+            ;;
+    esac
+
+    echo "Checking for broken links in '$dest_real'..."
+    local -a BROKEN_LINKS=()
+    while IFS= read -r -d '' broken_link; do
+        BROKEN_LINKS+=("$broken_link")
+    done < <(find "$dest_real" -xtype l -print0 2>/dev/null)
+
+    if [[ ${#BROKEN_LINKS[@]} -gt 0 ]]; then
+        for broken_link in "${BROKEN_LINKS[@]}"; do
+            rm -f "$broken_link"
+            echo "Removed broken link: $broken_link"
+        done
+    else
+        echo "No broken links found in '$dest_real'."
+    fi
+    echo ""
+
+    mapfile -d '' -t FOUND_SCRIPTS < <(
+        find "$src_dir" -mindepth 2 -type f \( -name "GameLinkerLinux.sh" -o -name "GameLinkerProton.sh" \) -print0 | sort -z
+    )
+
+    local TOTAL=0
+    local SUCCEEDED=0
+    local FAILED=0
+
+    if [[ ${#FOUND_SCRIPTS[@]} -eq 0 ]]; then
+        echo "No GameLinkerLinux.sh or GameLinkerProton.sh scripts found under '$src_dir'."
+        echo ""
+    else
+        for script_path in "${FOUND_SCRIPTS[@]}"; do
+            local game_dir script_name rc
+            game_dir="$(dirname "$script_path")"
+            script_name="$(basename "$script_path")"
+            TOTAL=$((TOTAL + 1))
+
+            echo "=== [$TOTAL] Running '$script_name' in '$game_dir' ==="
+
+            if (
+                cd "$game_dir" || exit 1
+                if [[ -x "./$script_name" ]]; then
+                    "./$script_name"
+                else
+                    bash "./$script_name"
+                fi
+            ); then
+                SUCCEEDED=$((SUCCEEDED + 1))
+                echo "Completed: '$script_name'"
+            else
+                rc=$?
+                FAILED=$((FAILED + 1))
+                echo "Error: '$script_name' in '$game_dir' exited with status $rc." >&2
+            fi
+            echo ""
+        done
+
+        echo "Summary: Total=$TOTAL | Succeeded=$SUCCEEDED | Failed=$FAILED"
+        echo ""
+    fi
+
+    shopt -s nullglob
+    local entry folder_path folder_name link_path target_real
+    for entry in "$src_dir"/*/; do
+        folder_path="${entry%/}"
+        folder_name=$(basename "$folder_path")
+        link_path="$dest_real/$folder_name"
+
+        if [[ -L "$folder_path" ]]; then
+            echo "Skipping symlinked source folder: $folder_path"
+            continue
+        fi
+
+        target_real=$(realpath "$folder_path")
+        if [[ "$target_real" = "$dest_real" ]]; then
+            echo "Skipping destination directory itself: $target_real"
+            continue
+        fi
+
+        if [[ -L "$link_path" ]]; then
+            rm "$link_path"
+        elif [[ -e "$link_path" ]]; then
+            echo "Skipping '$link_path': a non-symlink file or directory already exists there." >&2
+            continue
+        fi
+
+        ln -s "$target_real" "$link_path"
+        echo "Linked: $link_path -> $target_real"
+    done
+    shopt -u nullglob
+
+    if [[ "$FAILED" -gt 0 ]]; then
+        exit 1
+    fi
+}
+
+run_create_links
