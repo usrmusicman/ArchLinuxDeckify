@@ -26,10 +26,10 @@ if [ "$(tty)" = "/dev/tty1" ]; then
     while true; do
         clear
         sleep 1
-        exec "$STEAMOS_SESSION_LAUNCHER"
+        "$STEAMOS_SESSION_LAUNCHER"
         clear
         sleep 1
-        exec "$DESKTOP_AUTOLOGIN"
+        "$DESKTOP_AUTOLOGIN"
         clear
         sleep 1
         exit
