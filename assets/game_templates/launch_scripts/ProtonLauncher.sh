@@ -13,15 +13,27 @@ GAME_NAME="GameName"
 LAUNCH_DIR="Game"
 LAUNCH_BINARY="ProgramName"
 
+# Other Launch Arguments (CLI arguments)
+LAUNCH_OPTIONS=""
+
 # Proton Compatibility Layer
 PROTON_COMPAT_PATH="$HOME/.local/share/Steam/compatibilitytools.d"
 PROTON_COMPAT_VERSION="ProtonLayerName"
 PROTON_PREFIX="path/to/prefix"
 
 # Launch Program
-exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
-    --action launch \
-    --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" \
-    --proton "${PROTON_COMPAT_PATH}/${PROTON_COMPAT_VERSION}" \
-    --prefix "${PROTON_PREFIX}" \
-    --gamescope "disabled"
+if [[ -z "$LAUNCH_OPTIONS" ]]
+    exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
+        --action launch \
+        --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" \
+        --proton "${PROTON_COMPAT_PATH}/${PROTON_COMPAT_VERSION}" \
+        --prefix "${PROTON_PREFIX}" \
+        --gamescope "disabled"
+else
+    exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
+        --action launch \
+        --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" "${LAUNCH_OPTIONS}" \
+        --proton "${PROTON_COMPAT_PATH}/${PROTON_COMPAT_VERSION}" \
+        --prefix "${PROTON_PREFIX}" \
+        --gamescope "disabled"
+fi

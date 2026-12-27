@@ -13,9 +13,20 @@ GAME_NAME="GameName"
 LAUNCH_DIR="Game"
 LAUNCH_BINARY="ProgramName"
 
+# Other Launch Arguments (CLI arguments)
+LAUNCH_OPTIONS=""
+
 # Launch Program
-exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
-    --action launch \
-    --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" \
-    --no-runtime \
-    --gamescope "disabled"
+if [[ -z "$LAUNCH_OPTIONS" ]]; then
+    exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
+        --action launch \
+        --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" \
+        --no-runtime \
+        --gamescope "disabled"
+else
+    exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
+        --action launch \
+        --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" "${LAUNCH_OPTIONS}" \
+        --no-runtime \
+        --gamescope "disabled"
+fi

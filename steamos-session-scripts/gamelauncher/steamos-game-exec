@@ -31,8 +31,51 @@ normalize_gamescope_mode() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -b|--binary)     CLI_BINARY="$2"; shift 2 ;;
-        --binary=*)      CLI_BINARY="${1#*=}"; shift ;;
+        -b|--binary)
+            [[ $# -ge 2 ]] || { echo "Error: $1 requires a path." >&2; exit 1; }
+            CLI_BINARY="$2"
+            shift 2
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -r|--runtime)    [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_RUNTIME="$2"; shift 2 ;;
+                    --runtime=*)     CLI_RUNTIME="${1#*=}"; shift ;;
+                    --no-runtime)    CLI_NO_RUNTIME=1; shift ;;
+                    -p|--proton)     [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_PROTON_DIR="$2"; shift 2 ;;
+                    --proton=*)      CLI_PROTON_DIR="${1#*=}"; shift ;;
+                    -d|--prefix)     [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_PREFIX_DIR="$2"; shift 2 ;;
+                    --prefix=*)      CLI_PREFIX_DIR="${1#*=}"; shift ;;
+                    --create-pfx)    [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_CREATE_PFX="$2"; shift 2 ;;
+                    --create-pfx=*)  CLI_CREATE_PFX="${1#*=}"; shift ;;
+                    --gamescope)     [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_GAMESCOPE=$(normalize_gamescope_mode "$2") || { echo "Error: Invalid --gamescope '$2'." >&2; exit 1; }; shift 2 ;;
+                    --gamescope=*)   CLI_GAMESCOPE=$(normalize_gamescope_mode "${1#*=}") || { echo "Error: Invalid --gamescope '${1#*=}'." >&2; exit 1; }; shift ;;
+                    --no-gamescope)  CLI_GAMESCOPE="disabled"; shift ;;
+                    --)              shift; EXTRA_ARGS+=("$@"); break ;;
+                    *)               EXTRA_ARGS+=("$1"); shift ;;
+                esac
+            done
+            ;;
+        --binary=*)
+            CLI_BINARY="${1#*=}"
+            shift
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -r|--runtime)    [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_RUNTIME="$2"; shift 2 ;;
+                    --runtime=*)     CLI_RUNTIME="${1#*=}"; shift ;;
+                    --no-runtime)    CLI_NO_RUNTIME=1; shift ;;
+                    -p|--proton)     [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_PROTON_DIR="$2"; shift 2 ;;
+                    --proton=*)      CLI_PROTON_DIR="${1#*=}"; shift ;;
+                    -d|--prefix)     [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_PREFIX_DIR="$2"; shift 2 ;;
+                    --prefix=*)      CLI_PREFIX_DIR="${1#*=}"; shift ;;
+                    --create-pfx)    [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_CREATE_PFX="$2"; shift 2 ;;
+                    --create-pfx=*)  CLI_CREATE_PFX="${1#*=}"; shift ;;
+                    --gamescope)     [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }; CLI_GAMESCOPE=$(normalize_gamescope_mode "$2") || { echo "Error: Invalid --gamescope '$2'." >&2; exit 1; }; shift 2 ;;
+                    --gamescope=*)   CLI_GAMESCOPE=$(normalize_gamescope_mode "${1#*=}") || { echo "Error: Invalid --gamescope '${1#*=}'." >&2; exit 1; }; shift ;;
+                    --no-gamescope)  CLI_GAMESCOPE="disabled"; shift ;;
+                    --)              shift; EXTRA_ARGS+=("$@"); break ;;
+                    *)               EXTRA_ARGS+=("$1"); shift ;;
+                esac
+            done
+            ;;
         -r|--runtime)    CLI_RUNTIME="$2"; shift 2 ;;
         --runtime=*)     CLI_RUNTIME="${1#*=}"; shift ;;
         --no-runtime)    CLI_NO_RUNTIME=1; shift ;;
