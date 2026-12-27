@@ -17,7 +17,7 @@
 # ------------------------------------------------
 # SteamOS Session Launchers
 # ------------------------------------------------
-export STEAMOS_SESSION_PATH="/opt/steamos-session"
+export STEAMOS_SESSION_PATH="/opt/steamos-session/steamos-session-scripts"
 export STEAMOS_SESSION_LAUNCHER="$STEAMOS_SESSION_PATH/steamos-session-launcher"
 export DESKTOP_AUTOLOGIN="startplasma-wayland"
 
@@ -27,10 +27,9 @@ if [ "$(tty)" = "/dev/tty1" ]; then
         clear
         $STEAMOS_SESSION_LAUNCHER
         clear
+        sleep 1
         $DESKTOP_AUTOLOGIN
         clear
-
-        # Optional: Prevent CPU throttling if the commands fail instantly
         sleep 1
     done
 fi

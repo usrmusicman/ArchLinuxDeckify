@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Directory where runner script resides
+export BASEDIR="${BASEDIR:-/opt/steamos-session}"
+
+# Launch Path
+ROOT_DIR_PATH="path/to/directory/holding/games"
+GAME_NAME="GameName"
+LAUNCH_DIR="Game"
+LAUNCH_BINARY="ProgramName"
+
+# Steam Linux Runtime
+RUNTIME_PATH="$HOME/.local/share/Steam/steamapps/common"
+RUNTIME_VERSION="SteamLinuxRuntimeVersion"
+RUNTIME_ENTRY="${RUNTIME_PATH}/SteamLinuxRuntime_${RUNTIME_VERSION}/run"
+
+# Launch Program
+exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
+    --action launch \
+    --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" \
+    --runtime "$RUNTIME_ENTRY" \
+    --gamescope "disabled"

@@ -4,40 +4,49 @@ set -euo pipefail
 BASEDIR="${BASEDIR:-/opt/steamos-session}"
 SCRIPTS_DIR="${BASEDIR}/steamos-session-scripts"
 GAMELAUNCHER_DIR="${SCRIPTS_DIR}/gamelauncher"
-LINK_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-link-generator"
+QUICK_LAUNCH_SCRIPT="${GAMELAUNCHER_DIR}/steamos-quick-launch"
+LINKER_EXEC_SCRIPT="${GAMELAUNCHER_DIR}/steamos-linker-exec"
 EXEC_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-exec"
 
 STEAMOS_SESSION_CONFIG="${STEAMOS_SESSION_CONFIG:-$HOME/.config/steamos-session/steamos-session-config}"
 LAUNCHPAD_SETTINGS_FILE="${LAUNCHPAD_SETTINGS_FILE:-$HOME/.config/steamos-launchpad/steamos-launchpad-settings.sh}"
 START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
+QUICK_LAUNCH_DIR="${QUICK_LAUNCH_DIR:-$HOME/Games/pc-ports}"
 DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
 
 CLI_ACTION=""
+CLI_QUICK_LAUNCH_DIR=""
+CLI_SCRIPT=""
 FORWARD_ARGS=()
 
 show_help() {
     cat <<EOF
-Usage: $(basename "$0") [OPTIONS] [-- <binary-args...>]
+Usage: $(basename "$0") [OPTIONS] [-- <target-args...>]
 
-Thin dispatcher for SteamOS game launching and global linking scripts.
+Thin dispatcher for SteamOS quick launching, game launching, and linker execution.
 Default BASEDIR: /opt/steamos-session
 
 General Options:
-  --action <launch|link>         Select target script without initial prompt
-  -h, --help                     Show this help message and exit
+  --action <quick-launch|launch|repair-symlinks>
+                                     Select target script without initial prompt
+  -h, --help                         Show this help message and exit
 
-Forwarded to steamos-game-link-generator:
-  --root-source-path <dir>       Global link source root
+Forwarded to steamos-quick-launch:
+  --quick-launch-dir <dir>           Directory to recursively scan for .sh scripts
+  -s, --script <path>                Directly launch a specific .sh script
+
+Forwarded to steamos-linker-exec:
+  --root-source-path <dir>           Root directory to scan for GameLinker*.sh
 
 Forwarded to steamos-game-exec:
-  -b, --binary <path>            Target binary/script or .exe/.bat/.cmd
-  -r, --runtime <path>           Steam Linux Runtime entrypoint
-      --no-runtime               Run Linux binary directly
-  -p, --proton <dir>             Proton version directory
-  -d, --prefix <dir>             Existing Proton prefix directory
-      --create-pfx <dir>         New Proton prefix directory
-      --gamescope <mode>         Gamescope mode: enabled or disabled
-      --no-gamescope             Shortcut for --gamescope disabled
+  -b, --binary <path>                Target binary/script or .exe/.bat/.cmd
+  -r, --runtime <path>               Steam Linux Runtime entrypoint
+      --no-runtime                   Run Linux binary directly
+  -p, --proton <dir>                 Proton version directory
+  -d, --prefix <dir>                 Existing Proton prefix directory
+      --create-pfx <dir>             New Proton prefix directory
+      --gamescope <mode>             Gamescope mode: enabled or disabled
+      --no-gamescope                 Shortcut for --gamescope disabled
 EOF
 }
 
@@ -48,6 +57,24 @@ while [[ $# -gt 0 ]]; do
             CLI_ACTION="$2"; shift 2 ;;
         --action=*)
             CLI_ACTION="${1#*=}"; [[ -n "$CLI_ACTION" ]] || { echo "Error: --action requires a non-empty value." >&2; exit 1; }
+            shift ;;
+        --quick-launch-dir)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
+            CLI_QUICK_LAUNCH_DIR="$2"
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2 ;;
+        --quick-launch-dir=*)
+            CLI_QUICK_LAUNCH_DIR="${1#*=}"
+            FORWARD_ARGS+=("$1")
+            shift ;;
+        -s|--script)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a script path." >&2; exit 1; }
+            CLI_SCRIPT="$2"
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2 ;;
+        --script=*)
+            CLI_SCRIPT="${1#*=}"
+            FORWARD_ARGS+=("$1")
             shift ;;
         -h|--help)
             show_help; exit 0 ;;
@@ -71,10 +98,16 @@ choose_main_action() {
         return 0
     fi
 
+    if [[ -n "$CLI_QUICK_LAUNCH_DIR" || -n "$CLI_SCRIPT" ]]; then
+        printf 'quick-launch\n'
+        return 0
+    fi
+
     if has_gui && command -v kdialog >/dev/null 2>&1; then
         kdialog --title "SteamOS Launcher" --menu "Select an action:" \
+            "quick-launch" "Quick Launch" \
             "launch" "Launch Game" \
-            "link" "Create Links" </dev/null 2>/dev/null
+            "repair-symlinks" "Repair Symlinks" </dev/null 2>/dev/null
         return 0
     fi
 
@@ -82,10 +115,11 @@ choose_main_action() {
         local -a z_env=(env)
         [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
         "${z_env[@]}" zenity --list --title="SteamOS Launcher" --text="Select an action:" \
-            --print-column=1 --hide-column=1 --width=460 --height=260 \
+            --print-column=1 --hide-column=1 --width=460 --height=300 \
             --column="Action" --column="Description" \
+            "quick-launch" "Quick Launch" \
             "launch" "Launch Game" \
-            "link" "Create Links" </dev/null 2>/dev/null
+            "repair-symlinks" "Repair Symlinks" </dev/null 2>/dev/null
         return 0
     fi
 
@@ -97,6 +131,12 @@ ACTION="$(choose_main_action || exit 0)"
 [[ -n "$ACTION" ]] || exit 0
 
 case "${ACTION,,}" in
+    quick-launch|quick_launch|"quick launch")
+        [[ -x "$QUICK_LAUNCH_SCRIPT" ]] || { echo "Error: Missing executable '$QUICK_LAUNCH_SCRIPT'." >&2; exit 1; }
+        BASEDIR="$BASEDIR" \
+        QUICK_LAUNCH_DIR="$QUICK_LAUNCH_DIR" \
+        exec "$QUICK_LAUNCH_SCRIPT" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+        ;;
     launch|launch_game|"launch game")
         [[ -x "$EXEC_SCRIPT" ]] || { echo "Error: Missing executable '$EXEC_SCRIPT'." >&2; exit 1; }
         BASEDIR="$BASEDIR" \
@@ -105,11 +145,11 @@ case "${ACTION,,}" in
         START_DIR="$START_DIR" \
         exec "$EXEC_SCRIPT" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
         ;;
-    link|create_links|"create links")
-        [[ -x "$LINK_SCRIPT" ]] || { echo "Error: Missing executable '$LINK_SCRIPT'." >&2; exit 1; }
+    repair-symlinks|repair_symlinks|"repair symlinks"|link|create_links|"create links")
+        [[ -x "$LINKER_EXEC_SCRIPT" ]] || { echo "Error: Missing executable '$LINKER_EXEC_SCRIPT'." >&2; exit 1; }
         BASEDIR="$BASEDIR" \
         DEST_PORTS_DIR="$DEST_PORTS_DIR" \
-        exec "$LINK_SCRIPT" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+        exec "$LINKER_EXEC_SCRIPT" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
         ;;
     *)
         echo "Error: Unknown action '$ACTION'." >&2

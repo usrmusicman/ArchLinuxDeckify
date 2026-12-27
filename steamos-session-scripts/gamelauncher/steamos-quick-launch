@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASEDIR="${BASEDIR:-/opt/steamos-session}"
+QUICK_LAUNCH_DIR="${QUICK_LAUNCH_DIR:-$HOME/Games/pc-ports}"
+
+CLI_QUICK_LAUNCH_DIR=""
+CLI_SCRIPT=""
+EXTRA_ARGS=()
+
+show_help() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS] [-- <script-args...>]
+
+Recursively discover and launch .sh scripts under QUICK_LAUNCH_DIR.
+Default BASEDIR: /opt/steamos-session
+Default QUICK_LAUNCH_DIR: \$HOME/Games/pc-ports
+
+Options:
+  --quick-launch-dir <dir>   Override search root directory
+  -s, --script <path>        Directly launch a specific .sh script (CLI fallback)
+  -h, --help                 Show this help message and exit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --quick-launch-dir)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
+            CLI_QUICK_LAUNCH_DIR="$2"; shift 2 ;;
+        --quick-launch-dir=*)
+            CLI_QUICK_LAUNCH_DIR="${1#*=}"; [[ -n "$CLI_QUICK_LAUNCH_DIR" ]] || { echo "Error: --quick-launch-dir requires a non-empty path." >&2; exit 1; }
+            shift ;;
+        -s|--script)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a script path." >&2; exit 1; }
+            CLI_SCRIPT="$2"; shift 2 ;;
+        --script=*)
+            CLI_SCRIPT="${1#*=}"; [[ -n "$CLI_SCRIPT" ]] || { echo "Error: --script requires a non-empty path." >&2; exit 1; }
+            shift ;;
+        -h|--help)
+            show_help; exit 0 ;;
+        --)
+            shift; EXTRA_ARGS+=("$@"); break ;;
+        *)
+            EXTRA_ARGS+=("$1"); shift ;;
+    esac
+done
+
+is_gamescope_session_running() {
+    [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]] && return 0
+    command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1
+}
+
+has_gui() {
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || is_gamescope_session_running
+}
+
+gui_dialog_backend() {
+    if has_gui && command -v kdialog >/dev/null 2>&1; then printf 'kdialog\n'; return 0; fi
+    if has_gui && command -v zenity >/dev/null 2>&1; then printf 'zenity\n'; return 0; fi
+    return 1
+}
+
+notify_error() {
+    local msg="$1"
+    local backend
+    if backend=$(gui_dialog_backend 2>/dev/null); then
+        if [[ "$backend" == "kdialog" ]]; then
+            kdialog --title "Quick Launch" --error "$msg" </dev/null 2>/dev/null || true
+        else
+            local -a z_env=(env)
+            [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
+            "${z_env[@]}" zenity --error --title="Quick Launch" --text="$msg" --width=460 </dev/null 2>/dev/null || true
+        fi
+    fi
+    printf 'Error: %s\n' "$msg" >&2
+}
+
+choose_script_gui() {
+    local search_root="$1"
+    shift
+    local -a scripts=("$@")
+
+    local backend selected=""
+    backend=$(gui_dialog_backend) || return 1
+
+    if [[ "$backend" == "kdialog" ]]; then
+        local -a args=()
+        local i rel
+        for i in "${!scripts[@]}"; do
+            rel="${scripts[$i]#"$search_root"/}"
+            args+=("$i" "$rel")
+        done
+        selected=$(kdialog --title "Quick Launch" --menu "Select a shell script to launch:" "${args[@]}" </dev/null 2>/dev/null) || return 1
+    else
+        local -a z_env=(env)
+        [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
+        local -a rows=()
+        local i rel
+        for i in "${!scripts[@]}"; do
+            rel="${scripts[$i]#"$search_root"/}"
+            rows+=("$i" "$rel")
+        done
+        selected=$("${z_env[@]}" zenity --list --title="Quick Launch" --text="Select a shell script to launch:" \
+            --print-column=1 --hide-column=1 --width=560 --height=360 \
+            --column="ID" --column="Script" "${rows[@]}" </dev/null 2>/dev/null) || return 1
+    fi
+
+    [[ -n "$selected" && -n "${scripts[$selected]:-}" ]] || return 1
+    printf '%s\n' "${scripts[$selected]}"
+}
+
+target_script=""
+
+if [[ -n "$CLI_SCRIPT" ]]; then
+    target_script="$CLI_SCRIPT"
+else
+    search_root="${CLI_QUICK_LAUNCH_DIR:-$QUICK_LAUNCH_DIR}"
+    mkdir -p "$search_root"
+    search_root="$(realpath "$search_root")"
+
+    mapfile -d '' -t FOUND_SCRIPTS < <(
+        find "$search_root" -type f -name "*.sh" -print0 | sort -z
+    )
+
+    if [[ ${#FOUND_SCRIPTS[@]} -eq 0 ]]; then
+        notify_error "No .sh scripts found under '$search_root'."
+        exit 1
+    fi
+
+    if gui_dialog_backend >/dev/null 2>&1; then
+        target_script=$(choose_script_gui "$search_root" "${FOUND_SCRIPTS[@]}") || exit 0
+    else
+        echo "=== Quick Launch Scripts ($search_root) ===" >&2
+        local i
+        for i in "${!FOUND_SCRIPTS[@]}"; do
+            printf '  %d) %s\n' "$((i + 1))" "${FOUND_SCRIPTS[$i]#"$search_root"/}" >&2
+        done
+        read -rp "Select script [1-${#FOUND_SCRIPTS[@]}]: " pick
+        if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#FOUND_SCRIPTS[@]} )); then
+            target_script="${FOUND_SCRIPTS[$((pick - 1))]}"
+        else
+            echo "Error: Invalid selection." >&2
+            exit 1
+        fi
+    fi
+fi
+
+[[ -f "$target_script" ]] || { notify_error "Script not found: '$target_script'"; exit 1; }
+target_real="$(realpath "$target_script")"
+target_dir="$(dirname "$target_real")"
+
+cd -- "$target_dir"
+if [[ -x "$target_real" ]]; then
+    exec "$target_real" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+else
+    exec bash "$target_real" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+fi

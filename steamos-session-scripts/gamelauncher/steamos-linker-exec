@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASEDIR="${BASEDIR:-/opt/steamos-session}"
+CLI_ROOT_SOURCE_PATH=""
+
+show_help() {
+    cat <<EOF
+Usage: $(basename "$0") [--root-source-path <dir>] [-h|--help]
+
+Find and execute all GameLinkerLinux.sh and GameLinkerProton.sh scripts
+underneath the selected target directory.
+Default BASEDIR: /opt/steamos-session
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --root-source-path)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "Error: $1 requires a directory path." >&2; exit 1; }
+            CLI_ROOT_SOURCE_PATH="$2"; shift 2 ;;
+        --root-source-path=*)
+            CLI_ROOT_SOURCE_PATH="${1#*=}"; shift ;;
+        -h|--help)
+            show_help; exit 0 ;;
+        *)
+            echo "Error: Unknown option '$1'." >&2; exit 1 ;;
+    esac
+done
+
+is_gamescope_session_running() {
+    [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${STEAM_GAMESCOPE_COMPOSITOR:-}" ]] && return 0
+    command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x gamescope >/dev/null 2>&1
+}
+
+has_gui() {
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || is_gamescope_session_running
+}
+
+gui_dialog_backend() {
+    if has_gui && command -v kdialog >/dev/null 2>&1; then printf 'kdialog\n'; return 0; fi
+    if has_gui && command -v zenity >/dev/null 2>&1; then printf 'zenity\n'; return 0; fi
+    return 1
+}
+
+select_target_dir() {
+    if [[ -n "$CLI_ROOT_SOURCE_PATH" ]]; then
+        printf '%s\n' "$CLI_ROOT_SOURCE_PATH"
+        return 0
+    fi
+
+    local backend chosen=""
+    backend=$(gui_dialog_backend) || {
+        echo "Error: GUI dialog backend (kdialog or zenity) is required." >&2
+        return 1
+    }
+
+    if [[ "$backend" == "kdialog" ]]; then
+        chosen=$(kdialog --getexistingdirectory "/" "Select Target Root Folder" </dev/null 2>/dev/null) || return 1
+    else
+        local -a z_env=(env)
+        [[ -z "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" ]] && z_env+=(GDK_BACKEND=x11)
+        chosen=$("${z_env[@]}" zenity --file-selection --directory --filename="/" --title="Select Target Root Folder" </dev/null 2>/dev/null) || return 1
+    fi
+
+    [[ -n "$chosen" ]] || { echo "Error: No folder selected in GUI dialog." >&2; return 1; }
+    printf '%s\n' "$chosen"
+}
+
+run_linker_scripts() {
+    local selected_dir
+    selected_dir=$(select_target_dir) || exit 1
+
+    [[ -d "$selected_dir" ]] || { echo "Error: Selected path '$selected_dir' is not a valid directory." >&2; exit 1; }
+
+    local root_dir
+    root_dir=$(realpath "$selected_dir")
+
+    mapfile -d '' -t FOUND_SCRIPTS < <(
+        find "$root_dir" -mindepth 2 -type f \( -name "GameLinkerLinux.sh" -o -name "GameLinkerProton.sh" \) -print0 | sort -z
+    )
+
+    local TOTAL=0 SUCCEEDED=0 FAILED=0
+
+    if [[ ${#FOUND_SCRIPTS[@]} -eq 0 ]]; then
+        echo "No GameLinkerLinux.sh or GameLinkerProton.sh scripts found under '$root_dir'."
+        return 0
+    fi
+
+    for script_path in "${FOUND_SCRIPTS[@]}"; do
+        local game_dir script_name rc
+        game_dir="$(dirname "$script_path")"
+        script_name="$(basename "$script_path")"
+        TOTAL=$((TOTAL + 1))
+
+        echo "=== [$TOTAL] Running '$script_name' in '$game_dir' ==="
+        if (
+            cd "$game_dir" || exit 1
+            if [[ -x "./$script_name" ]]; then
+                "./$script_name"
+            else
+                bash "./$script_name"
+            fi
+        ); then
+            SUCCEEDED=$((SUCCEEDED + 1))
+            echo "Completed: '$script_name'"
+        else
+            rc=$?
+            FAILED=$((FAILED + 1))
+            echo "Error: '$script_name' in '$game_dir' exited with status $rc." >&2
+        fi
+        echo ""
+    done
+
+    echo "Summary: Total=$TOTAL | Succeeded=$SUCCEEDED | Failed=$FAILED"
+    [[ "$FAILED" -gt 0 ]] && exit 1
+}
+
+run_linker_scripts
