@@ -7,7 +7,7 @@ STEAMAPPS_COMMON_DIR="${STEAMAPPS_COMMON_DIR:-$STEAM_ROOT_DIR/steamapps/common}"
 PREFIXES_BASE_DIR="${PREFIXES_BASE_DIR:-$HOME/.proton_prefixes}"
 STEAMOS_SESSION_CONFIG="${STEAMOS_SESSION_CONFIG:-$HOME/.config/steamos-session/steamos-session-config}"
 LAUNCHPAD_SETTINGS_FILE="${LAUNCHPAD_SETTINGS_FILE:-$HOME/.config/steamos-launchpad/steamos-launchpad-settings.sh}"
-START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
+START_DIR="${START_DIR:-$HOME/Games/steamos-quick-launch}"
 
 CREATE_PFX_SENTINEL="__CREATE_NEW_PREFIX__"
 NO_RUNTIME_SENTINEL="__NO_RUNTIME__"

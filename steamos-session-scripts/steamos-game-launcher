@@ -10,9 +10,9 @@ EXEC_SCRIPT="${GAMELAUNCHER_DIR}/steamos-game-exec"
 
 STEAMOS_SESSION_CONFIG="${STEAMOS_SESSION_CONFIG:-$HOME/.config/steamos-session/steamos-session-config}"
 LAUNCHPAD_SETTINGS_FILE="${LAUNCHPAD_SETTINGS_FILE:-$HOME/.config/steamos-launchpad/steamos-launchpad-settings.sh}"
-START_DIR="${START_DIR:-$HOME/Games/pc-ports}"
-QUICK_LAUNCH_DIR="${QUICK_LAUNCH_DIR:-$HOME/Games/pc-ports}"
-DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/pc-ports}"
+START_DIR="${START_DIR:-$HOME/Games/steamos-quick-launch}"
+QUICK_LAUNCH_DIR="${QUICK_LAUNCH_DIR:-$HOME/Games/steamos-quick-launch}"
+DEST_PORTS_DIR="${DEST_PORTS_DIR:-$HOME/Games/steamos-quick-launch}"
 
 CLI_ACTION=""
 CLI_QUICK_LAUNCH_DIR=""
