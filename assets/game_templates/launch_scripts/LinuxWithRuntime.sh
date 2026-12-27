@@ -14,7 +14,7 @@ LAUNCH_DIR="Game"
 LAUNCH_BINARY="ProgramName"
 
 # Other Launch Arguments (CLI arguments)
-LAUNCH_OPTIONS=""
+LAUNCH_OPTIONS=()
 
 # Steam Linux Runtime
 RUNTIME_PATH="$HOME/.local/share/Steam/steamapps/common"
@@ -22,7 +22,7 @@ RUNTIME_VERSION="SteamLinuxRuntimeVersion"
 RUNTIME_ENTRY="${RUNTIME_PATH}/SteamLinuxRuntime_${RUNTIME_VERSION}/run"
 
 # Launch Program
-if [[ -z "$LAUNCH_OPTIONS" ]]; then
+if (( ${#LAUNCH_OPTIONS[@]} == 0 )); then
     exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
         --action launch \
         --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" \
@@ -31,7 +31,7 @@ if [[ -z "$LAUNCH_OPTIONS" ]]; then
 else
     exec "${BASEDIR}/steamos-session-scripts/steamos-game-launcher" \
         --action launch \
-        --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" "${LAUNCH_OPTIONS}" \
+        --binary "${ROOT_DIR_PATH}/${GAME_NAME}/${LAUNCH_DIR}/${LAUNCH_BINARY}" "${LAUNCH_OPTIONS[@]}" \
         --runtime "$RUNTIME_ENTRY" \
         --gamescope "disabled"
 fi
