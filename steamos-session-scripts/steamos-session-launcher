@@ -23,13 +23,6 @@ fi
 
 udiskie -a &
 
-mkdir -p "$HOME/.local/bin"
-cat << 'EOF' > "$HOME/.local/bin/steamos-session-select"
-#!/usr/bin/env bash
-steam -shutdown
-EOF
-chmod +x "$HOME/.local/bin/steamos-session-select"
-
 catimg "$STEAMOS_SESSION_ICON"
 
 STEAM_CMD=()
