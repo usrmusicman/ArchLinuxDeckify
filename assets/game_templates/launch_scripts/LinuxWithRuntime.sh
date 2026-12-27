@@ -4,6 +4,9 @@ set -euo pipefail
 # Directory where runner script resides
 export BASEDIR="${BASEDIR:-/opt/steamos-session}"
 
+# Game's human human readable name
+GAME_TITLE='Game Title Name'
+
 # Launch Path
 ROOT_DIR_PATH="path/to/directory/holding/games"
 GAME_NAME="GameName"
