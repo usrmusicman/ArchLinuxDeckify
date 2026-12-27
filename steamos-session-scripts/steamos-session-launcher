@@ -94,8 +94,4 @@ LAUNCH_CMD=("gamescope" "${GS_ARGS[@]}" "--" "${STEAM_CMD[@]}" "${STEAMOS_FLAGS[
 
 echo "==> Initializing Gamescope GamepadUI Interface..." >&2
 
-if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-    exec dbus-run-session -- "${LAUNCH_CMD[@]}" 2>/dev/null
-else
-    exec "${LAUNCH_CMD[@]}" 2>/dev/null
-fi
+exec "${LAUNCH_CMD[@]}" 2>/dev/null
